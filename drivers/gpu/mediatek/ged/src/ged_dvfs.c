@@ -69,7 +69,7 @@ enum MTK_GPU_DVFS_TYPE g_CommitType;
 unsigned long g_ulCommitFreq;
 
 #ifdef ENABLE_COMMON_DVFS
-static unsigned int boost_gpu_enable;
+static unsigned int boost_gpu_enable = 1;
 static unsigned int gpu_bottom_freq;
 static unsigned int gpu_cust_boost_freq;
 static unsigned int gpu_cust_upbound_freq;
@@ -184,6 +184,14 @@ static int gx_dvfs_loading_mode = LOADING_ACTIVE;
 struct GpuUtilization_Ex g_Util_Ex;
 static int ged_get_dvfs_loading_mode(void);
 #endif
+
+/*
+ * Keep the GPU above the lowest OPP so a short idle gap does not force a
+ * full down/up ramp, which shows up as UI and game stutter. The value is
+ * resolved against the real MT6785 DVFS table below and can still be
+ * overridden at runtime through the GED bottom frequency interface.
+ */
+#define GED_DEFAULT_BOTTOM_FREQ_KHZ 495000
 
 #define GED_DVFS_TIMER_BASED_DVFS_MARGIN 30
 static int gx_tb_dvfs_margin = GED_DVFS_TIMER_BASED_DVFS_MARGIN;
@@ -918,7 +926,7 @@ GED_ERROR ged_dvfs_um_commit(unsigned long gpu_tar_freq, bool bFallback)
 }
 
 #ifdef GED_ENABLE_FB_DVFS
-#define DEFAULT_DVFS_MARGIN 100 /* 10% margin */
+#define DEFAULT_DVFS_MARGIN 150 /* 15% margin: ramp sooner than the 10% default */
 #define FIXED_FPS_MARGIN 3 /* Fixed FPS margin: 3fps */
 
 int gx_fb_dvfs_margin = DEFAULT_DVFS_MARGIN;/* 10-bias */
@@ -2289,6 +2297,17 @@ GED_ERROR ged_dvfs_system_init(void)
 	g_dvfs_skip_round = 0;
 
 	g_bottom_freq_id = mt_gpufreq_get_dvfs_table_num() - 1;
+	{
+		unsigned int i;
+
+		for (i = 0; i < mt_gpufreq_get_dvfs_table_num(); i++) {
+			if (mt_gpufreq_get_freq_by_idx(i) <=
+					GED_DEFAULT_BOTTOM_FREQ_KHZ) {
+				g_bottom_freq_id = i;
+				break;
+			}
+		}
+	}
 	gpu_bottom_freq = mt_gpufreq_get_freq_by_idx(g_bottom_freq_id);
 
 	g_cust_boost_freq_id = mt_gpufreq_get_dvfs_table_num() - 1;
