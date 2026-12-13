@@ -78,6 +78,7 @@ static unsigned int gpu_cust_upbound_freq;
 static unsigned int g_ui32PreFreqID;
 static unsigned int g_ui32CurFreqID;
 static unsigned int g_bottom_freq_id;
+static unsigned int g_ui_boost_freq_id;
 static unsigned int g_last_def_commit_freq_id;
 static unsigned int g_cust_upbound_freq_id;
 static unsigned int g_cust_boost_freq_id;
@@ -186,12 +187,11 @@ static int ged_get_dvfs_loading_mode(void);
 #endif
 
 /*
- * Keep the GPU above the lowest OPP so a short idle gap does not force a
- * full down/up ramp, which shows up as UI and game stutter. The value is
- * resolved against the real MT6785 DVFS table below and can still be
- * overridden at runtime through the GED bottom frequency interface.
+ * Cap touch-triggered GPU input boost at a balanced UI OPP (~545 MHz) instead
+ * of slamming straight to OPP 0 (900 MHz), while heavy rendering / games
+ * still scale up to max via FB_DVFS.
  */
-#define GED_DEFAULT_BOTTOM_FREQ_KHZ 420000
+#define GED_TOUCH_BOOST_FREQ_KHZ 545000
 
 #define GED_DVFS_TIMER_BASED_DVFS_MARGIN 30
 static int gx_tb_dvfs_margin = GED_DVFS_TIMER_BASED_DVFS_MARGIN;
@@ -926,7 +926,7 @@ GED_ERROR ged_dvfs_um_commit(unsigned long gpu_tar_freq, bool bFallback)
 }
 
 #ifdef GED_ENABLE_FB_DVFS
-#define DEFAULT_DVFS_MARGIN 150 /* 15% margin: ramp sooner than the 10% default */
+#define DEFAULT_DVFS_MARGIN 120 /* 12% margin: balanced ramp for smooth UI without excess power */
 #define FIXED_FPS_MARGIN 3 /* Fixed FPS margin: 3fps */
 
 int gx_fb_dvfs_margin = DEFAULT_DVFS_MARGIN;/* 10-bias */
@@ -1552,7 +1552,7 @@ void ged_dvfs_boost_gpu_freq(void)
 	if (gpu_debug_enable)
 		GED_LOGE("%s", __func__);
 
-	ged_dvfs_freq_input_boostCB(0);
+	ged_dvfs_freq_input_boostCB(g_ui_boost_freq_id);
 }
 
 static void ged_dvfs_set_bottom_gpu_freq(unsigned int ui32FreqLevel)
@@ -2297,18 +2297,20 @@ GED_ERROR ged_dvfs_system_init(void)
 	g_dvfs_skip_round = 0;
 
 	g_bottom_freq_id = mt_gpufreq_get_dvfs_table_num() - 1;
+	gpu_bottom_freq = mt_gpufreq_get_freq_by_idx(g_bottom_freq_id);
+
+	g_ui_boost_freq_id = 0;
 	{
 		unsigned int i;
 
 		for (i = 0; i < mt_gpufreq_get_dvfs_table_num(); i++) {
 			if (mt_gpufreq_get_freq_by_idx(i) <=
-					GED_DEFAULT_BOTTOM_FREQ_KHZ) {
-				g_bottom_freq_id = i;
+					GED_TOUCH_BOOST_FREQ_KHZ) {
+				g_ui_boost_freq_id = i;
 				break;
 			}
 		}
 	}
-	gpu_bottom_freq = mt_gpufreq_get_freq_by_idx(g_bottom_freq_id);
 
 	g_cust_boost_freq_id = mt_gpufreq_get_dvfs_table_num() - 1;
 	gpu_cust_boost_freq = mt_gpufreq_get_freq_by_idx(g_cust_boost_freq_id);
