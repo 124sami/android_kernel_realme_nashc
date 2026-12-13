@@ -191,7 +191,7 @@ static int ged_get_dvfs_loading_mode(void);
  * resolved against the real MT6785 DVFS table below and can still be
  * overridden at runtime through the GED bottom frequency interface.
  */
-#define GED_DEFAULT_BOTTOM_FREQ_KHZ 495000
+#define GED_DEFAULT_BOTTOM_FREQ_KHZ 420000
 
 #define GED_DVFS_TIMER_BASED_DVFS_MARGIN 30
 static int gx_tb_dvfs_margin = GED_DVFS_TIMER_BASED_DVFS_MARGIN;
