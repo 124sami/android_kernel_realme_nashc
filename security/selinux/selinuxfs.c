@@ -258,7 +258,8 @@ static int sel_mmap_handle_status(struct file *filp,
 	struct page    *status = filp->private_data;
 	unsigned long	size = vma->vm_end - vma->vm_start;
 
-	BUG_ON(!status);
+	if (!status)
+		return -EFAULT;
 
 	/* only allows one page from the head */
 	if (vma->vm_pgoff > 0 || size != PAGE_SIZE)
