@@ -50,16 +50,19 @@ jobs:
           assert not (DST / "qx_main.c").exists()
           print("copied 12 NB9 sources, QX excluded")
 
-          # Linux 4.19: mmap_lock was called mmap_sem
+          # Linux 4.19: mmap_lock was called mmap_sem; get_task_mm/mmput need sched/mm.h
           p = DST / "nb9_mem.c"
           t = p.read_text()
           assert "mmap_lock" in t, "unexpected nb9_mem.c layout"
-          p.write_text(t.replace("mmap_lock", "mmap_sem"))
-          print("nb9_mem.c: mmap_lock -> mmap_sem")
+          t = t.replace("mmap_lock", "mmap_sem")
+          if "linux/sched/mm.h" not in t:
+              t = t.replace("#include <linux/sched.h>",
+                            "#include <linux/sched.h>\n#include <linux/sched/mm.h>", 1)
+          p.write_text(t)
+          print("nb9_mem.c: mmap_sem + sched/mm.h include")
 
-          # Built-in fix: modules / module_mutex / last_unloaded_module are
-          # static in kernel/module.c, so module-only stealth code must be
-          # compiled out when NB9 is linked into vmlinux.
+          # Built-in fix: modules / module_mutex / last_unloaded_module are static in
+          # kernel/module.c, so module-only stealth code must be compiled out.
           p = DST / "nb9_stealth.c"
           lines = p.read_text().splitlines(keepends=True)
           out, i, wrapped = [], 0, 0
@@ -98,7 +101,6 @@ jobs:
               '\tbool "NB9 userspace ABI driver (clean-room, built-in)"',
               "\tdepends on ARM64",
               "\tselect PERF_EVENTS",
-              "\tselect HW_BREAKPOINT",
               "\tselect KPROBES",
               "\thelp",
               "\t  Clean-room NB9 driver (ioctl 601..632 via sys_call_table),",
@@ -133,13 +135,12 @@ jobs:
           t = t.replace("# CONFIG_KPROBES is not set", "CONFIG_KPROBES=y")
           t = t.replace("CONFIG_KALLSYMS_ALL=n", "CONFIG_KALLSYMS_ALL=y")
           have = t.splitlines()
-          for c in ["CONFIG_NB9_DRIVER=y", "CONFIG_KPROBES=y", "CONFIG_HW_BREAKPOINT=y",
-                    "CONFIG_PERF_EVENTS=y", "CONFIG_KALLSYMS=y", "CONFIG_KALLSYMS_ALL=y",
-                    "CONFIG_KSU_MANUAL_HOOK=y"]:
+          for c in ["CONFIG_NB9_DRIVER=y", "CONFIG_KPROBES=y", "CONFIG_PERF_EVENTS=y",
+                    "CONFIG_KALLSYMS=y", "CONFIG_KALLSYMS_ALL=y", "CONFIG_KSU_MANUAL_HOOK=y"]:
               if c not in have:
                   t = t.rstrip("\n") + "\n" + c + "\n"
           dc.write_text(t)
-          print("nashc_defconfig patched (NB9=y, KPROBES=y, KSU_MANUAL_HOOK=y pinned)")
+          print("nashc_defconfig patched (NB9=y, KPROBES=y, PERF_EVENTS=y, KSU_MANUAL_HOOK=y)")
           PY
 
       - name: Build
@@ -154,9 +155,11 @@ jobs:
 
       - name: Verify NB9 is built-in
         run: |
-          grep -q '^CONFIG_NB9_DRIVER=y'      out/.config
-          grep -q '^CONFIG_KPROBES=y'         out/.config
-          grep -q '^CONFIG_KSU_MANUAL_HOOK=y' out/.config
+          grep -q '^CONFIG_NB9_DRIVER=y'         out/.config
+          grep -q '^CONFIG_KPROBES=y'            out/.config
+          grep -q '^CONFIG_KSU_MANUAL_HOOK=y'    out/.config
+          grep -q '^CONFIG_PERF_EVENTS=y'        out/.config
+          grep -q '^CONFIG_HAVE_HW_BREAKPOINT=y' out/.config
           grep -q '^# CONFIG_LTO_CLANG is not set' out/.config
           grep -q 'nb9_entry'         out/System.map
           grep -q 'nb9_dispatch_regs' out/System.map
