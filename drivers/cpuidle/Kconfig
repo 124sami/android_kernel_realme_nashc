@@ -24,6 +24,17 @@ config CPU_IDLE_GOV_LADDER
 config CPU_IDLE_GOV_MENU
 	bool "Menu governor (for tickless system)"
 
+config CPU_IDLE_GOV_TEO
+	bool "Timer events oriented (TEO) governor (for tickless system)"
+	help
+	  This governor implements a timer events oriented idle state selection
+	  algorithm. It is based on the observation that timer events are often
+	  the most significant source of CPU wakeups from idle states, so the
+	  time to the closest timer event is used to select an idle state, with
+	  information from recent idle intervals used to refine the estimate.
+
+	  If unsure, say N.
+
 config CPU_IDLE_GOV_MTK
         bool "MTK governor (for MediaTek SoCs)"
         help

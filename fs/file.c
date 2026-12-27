@@ -18,6 +18,7 @@
 #include <linux/bitops.h>
 #include <linux/spinlock.h>
 #include <linux/rcupdate.h>
+#include <uapi/linux/close_range.h>
 
 unsigned int sysctl_nr_open __read_mostly = 1024*1024;
 unsigned int sysctl_nr_open_min = BITS_PER_LONG;
@@ -637,6 +638,96 @@ out_unlock:
 	return -EBADF;
 }
 EXPORT_SYMBOL(__close_fd); /* for ksys_close() */
+
+static inline void __range_cloexec(struct files_struct *cur_fds,
+				   unsigned int fd, unsigned int max_fd)
+{
+	struct fdtable *fdt;
+	unsigned int cur_max;
+
+	spin_lock(&cur_fds->file_lock);
+	fdt = files_fdtable(cur_fds);
+	if (fdt->max_fds) {
+		cur_max = fdt->max_fds - 1;
+		max_fd = min(max_fd, cur_max);
+		if (fd <= max_fd)
+			bitmap_set(fdt->close_on_exec, fd, max_fd - fd + 1);
+	}
+	spin_unlock(&cur_fds->file_lock);
+}
+
+static struct file *__range_pick_file(struct files_struct *files,
+				      unsigned int *fd, unsigned int max_fd)
+{
+	struct fdtable *fdt = files_fdtable(files);
+	unsigned int n = *fd;
+
+	if (!fdt->max_fds)
+		return NULL;
+
+	max_fd = min(max_fd, fdt->max_fds - 1);
+	while (n <= max_fd) {
+		struct file *file;
+
+		n = find_next_bit(fdt->open_fds, max_fd + 1, n);
+		if (n > max_fd)
+			break;
+		file = fdt->fd[n];
+		if (file) {
+			rcu_assign_pointer(fdt->fd[n], NULL);
+			__put_unused_fd(files, n);
+			*fd = n + 1;
+			return file;
+		}
+		n++;
+	}
+
+	return NULL;
+}
+
+static inline void __range_close(struct files_struct *cur_fds,
+				 unsigned int fd, unsigned int max_fd)
+{
+	struct file *file;
+
+	spin_lock(&cur_fds->file_lock);
+	while ((file = __range_pick_file(cur_fds, &fd, max_fd)) != NULL) {
+		spin_unlock(&cur_fds->file_lock);
+		filp_close(file, cur_fds);
+		cond_resched();
+		spin_lock(&cur_fds->file_lock);
+	}
+	spin_unlock(&cur_fds->file_lock);
+}
+
+int __close_range(unsigned int fd, unsigned int max_fd, unsigned int flags)
+{
+	struct files_struct *displaced = NULL;
+	struct files_struct *cur_fds;
+
+	if (flags & ~(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC))
+		return -EINVAL;
+
+	if (fd > max_fd)
+		return -EINVAL;
+
+	if (flags & CLOSE_RANGE_UNSHARE) {
+		int ret = unshare_files(&displaced);
+		if (ret)
+			return ret;
+	}
+
+	cur_fds = current->files;
+	if (flags & CLOSE_RANGE_CLOEXEC)
+		__range_cloexec(cur_fds, fd, max_fd);
+	else
+		__range_close(cur_fds, fd, max_fd);
+
+	if (displaced)
+		put_files_struct(displaced);
+
+	return 0;
+}
 
 void do_close_on_exec(struct files_struct *files)
 {
