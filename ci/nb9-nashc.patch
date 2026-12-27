@@ -1,0 +1,2846 @@
+From a0e3e8278bdc417211e18fd06eda24e306eb4a11 Mon Sep 17 00:00:00 2001
+From: 124sami <124sami@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 02:27:28 +0800
+Subject: [PATCH] Add NB9 clean-room driver (nb9 only) for nashc
+
+In-tree port of the nb9 ABI driver from 124sami/nb9-hook (nb9 family
+only, QX excluded):
+- drivers/nb9/: ioctl 601..632 via sys_call_table[__NR_ioctl] hook,
+  process memory read/write, PID/module-base lookup, hide/recover,
+  hardware + software breakpoints, hook attach with register/stack
+  rotation, gyro and touch injection, stealth bypass.
+- Adapted to 4.19 (mmap_sem), wired into drivers/Kconfig + Makefile.
+- nashc_defconfig: enable PERF_EVENTS, KPROBES, KALLSYMS_ALL,
+  NB9_DRIVER; disable LTO_CLANG and TRIM_UNUSED_KSYMS.
+- Must be applied after ci/ksun-susfs-nashc.patch.
+---
+ arch/arm64/configs/nashc_defconfig |  12 +-
+ drivers/Kconfig                    |   1 +
+ drivers/Makefile                   |   2 +
+ drivers/nb9/Kconfig                |  19 ++
+ drivers/nb9/Makefile               |  15 +
+ drivers/nb9/nb9.h                  | 167 +++++++++++
+ drivers/nb9/nb9_abi.h              | 254 ++++++++++++++++
+ drivers/nb9/nb9_bp.c               | 455 +++++++++++++++++++++++++++++
+ drivers/nb9/nb9_entry.S            |  29 ++
+ drivers/nb9/nb9_gyro.c             | 240 +++++++++++++++
+ drivers/nb9/nb9_hook.c             | 132 +++++++++
+ drivers/nb9/nb9_main.c             | 322 ++++++++++++++++++++
+ drivers/nb9/nb9_mem.c              | 236 +++++++++++++++
+ drivers/nb9/nb9_proc.c             | 350 ++++++++++++++++++++++
+ drivers/nb9/nb9_stealth.c          | 187 ++++++++++++
+ drivers/nb9/nb9_touch.c            | 187 ++++++++++++
+ drivers/nb9/nb9_tracking.c         |  56 ++++
+ 17 files changed, 2660 insertions(+), 4 deletions(-)
+ create mode 100644 drivers/nb9/Kconfig
+ create mode 100644 drivers/nb9/Makefile
+ create mode 100644 drivers/nb9/nb9.h
+ create mode 100644 drivers/nb9/nb9_abi.h
+ create mode 100644 drivers/nb9/nb9_bp.c
+ create mode 100644 drivers/nb9/nb9_entry.S
+ create mode 100644 drivers/nb9/nb9_gyro.c
+ create mode 100644 drivers/nb9/nb9_hook.c
+ create mode 100644 drivers/nb9/nb9_main.c
+ create mode 100644 drivers/nb9/nb9_mem.c
+ create mode 100644 drivers/nb9/nb9_proc.c
+ create mode 100644 drivers/nb9/nb9_stealth.c
+ create mode 100644 drivers/nb9/nb9_touch.c
+ create mode 100644 drivers/nb9/nb9_tracking.c
+
+diff --git a/arch/arm64/configs/nashc_defconfig b/arch/arm64/configs/nashc_defconfig
+index d334b287f..9e649a282 100644
+--- a/arch/arm64/configs/nashc_defconfig
++++ b/arch/arm64/configs/nashc_defconfig
+@@ -14,7 +14,7 @@ CONFIG_CPUSETS=y
+ CONFIG_SYSCTL_SYSCALL=y
+ # CONFIG_FHANDLE is not set
+ CONFIG_KALLSYMS=y
+-CONFIG_KALLSYMS_ALL=n
++CONFIG_KALLSYMS_ALL=y
+ # CONFIG_KALLSYMS_BASE_RELATIVE is not set
+ CONFIG_MTK_SCHED_EXTENSION=y
+ CONFIG_MTK_IDLE_BALANCE_ENHANCEMENT=y
+@@ -42,8 +42,8 @@ CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y
+ CONFIG_CPU_FREQ_GOV_POWERSAVE=y
+ CONFIG_CPU_FREQ_GOV_USERSPACE=y
+ CONFIG_CPU_FREQ_GOV_ONDEMAND=y
+-CONFIG_KPROBES=n
+-CONFIG_LTO_CLANG=y
++CONFIG_KPROBES=y
++# CONFIG_LTO_CLANG is not set
+ CONFIG_HZ_300=y
+ CONFIG_BLK_WBT=y
+ CONFIG_BLK_WBT_SQ=y
+@@ -498,7 +498,7 @@ CONFIG_STACKPROTECTOR_STRONG=y
+ CONFIG_STACKPROTECTOR=y
+ CONFIG_STRICT_KERNEL_RWX=y
+ CONFIG_STRICT_MODULE_RWX=y
+-CONFIG_TRIM_UNUSED_KSYMS=y
++CONFIG_TRIM_UNUSED_KSYMS=n
+ CONFIG_UNUSED_KSYMS_WHITELIST="android/ksysm_whitelist"
+ 
+ # Misc
+@@ -511,3 +511,7 @@ CONFIG_MTK_CAMERA_ISP_OWE_SUPPORT=y
+ CONFIG_KSU=y
+ CONFIG_KSU_MANUAL_HOOK=y
+ CONFIG_KSU_SUSFS=y
++
++# NB9 clean-room driver (needs PERF_EVENTS for hw breakpoints)
++CONFIG_PERF_EVENTS=y
++CONFIG_NB9_DRIVER=y
+diff --git a/drivers/Kconfig b/drivers/Kconfig
+index 90c02c2bb..9f142c1ec 100644
+--- a/drivers/Kconfig
++++ b/drivers/Kconfig
+@@ -227,4 +227,5 @@ source "drivers/interconnect/Kconfig"
+ 
+ source "drivers/energy_model/Kconfig"
+ source "drivers/kernelsu/Kconfig"
++source "drivers/nb9/Kconfig"
+ endmenu
+diff --git a/drivers/Makefile b/drivers/Makefile
+index 8c73e43e7..2bab13413 100644
+--- a/drivers/Makefile
++++ b/drivers/Makefile
+@@ -193,3 +193,5 @@ obj-$(CONFIG_GNSS)		+= gnss/
+ obj-$(CONFIG_INTERCONNECT)     += interconnect/
+ 
+ obj-$(CONFIG_KSU) += kernelsu/
++
++obj-$(CONFIG_NB9_DRIVER) += nb9/
+diff --git a/drivers/nb9/Kconfig b/drivers/nb9/Kconfig
+new file mode 100644
+index 000000000..e3aecd7f5
+--- /dev/null
++++ b/drivers/nb9/Kconfig
+@@ -0,0 +1,19 @@
++# SPDX-License-Identifier: MIT
++
++config NB9_DRIVER
++	bool "NB9 userspace ABI driver (clean-room)"
++	depends on ARM64
++	depends on PERF_EVENTS
++	depends on KPROBES
++	depends on KALLSYMS_ALL
++	default n
++	help
++	  Build the clean-room NB9 driver (ioctl 601..632 on a hooked
++	  sys_ioctl, process memory access, process hide/recover,
++	  hardware + software breakpoints, gyro/touch injection,
++	  hook attach with register/stack rotation) directly into
++	  the kernel.  Written for arm64 Linux 4.19.
++
++	  When built in, the module-list/sysfs hiding in the bypass
++	  command is a no-op; dmesg/kptr restriction and log scrubbing
++	  still apply.
+diff --git a/drivers/nb9/Makefile b/drivers/nb9/Makefile
+new file mode 100644
+index 000000000..9fa05cd3c
+--- /dev/null
++++ b/drivers/nb9/Makefile
+@@ -0,0 +1,15 @@
++# SPDX-License-Identifier: MIT
++
++obj-$(CONFIG_NB9_DRIVER) += nb9.o
++
++nb9-objs := \
++	nb9_main.o \
++	nb9_entry.o \
++	nb9_bp.o \
++	nb9_mem.o \
++	nb9_proc.o \
++	nb9_hook.o \
++	nb9_touch.o \
++	nb9_gyro.o \
++	nb9_tracking.o \
++	nb9_stealth.o
+diff --git a/drivers/nb9/nb9.h b/drivers/nb9/nb9.h
+new file mode 100644
+index 000000000..e271af004
+--- /dev/null
++++ b/drivers/nb9/nb9.h
+@@ -0,0 +1,167 @@
++/*
++ * SPDX-License-Identifier: MIT
++ * License: MIT
++ *
++ * nb9-hook
++ * Author: mahdi bin iqbal <islamdmahadi943@gmail.com>
++ * Copyright (c) 2026 mahdi bin iqbal <islamdmahadi943@gmail.com>
++ */
++
++#ifndef NB9_H
++#define NB9_H
++
++#include <linux/types.h>
++#include <linux/printk.h>
++#include <linux/list.h>
++#include <linux/spinlock.h>
++#include <linux/mutex.h>
++#include <linux/sched.h>
++#include <linux/mm.h>
++#include <linux/pid.h>
++#include <linux/perf_event.h>
++#include <linux/hw_breakpoint.h>
++#include <linux/ktime.h>
++#include <asm/ptrace.h>
++
++#include "nb9_abi.h"
++
++#define NB9_NAME "nb9"
++#define NB9_MAX_HITS 32
++#define NB9_MAX_TASKS 64
++#define NB9_MAX_BPS   32
++#define NB9_CHUNK     4096
++
++struct nb9_regcfg {
++	u8  write_gp;
++	u8  write_fp;
++	s32 gp_count;
++	s32 gp_idx[MAX_MODIFY_REGS];
++	u64 gp_val[MAX_MODIFY_REGS];
++	s32 fp_count;
++	s32 fp_idx[MAX_MODIFY_REGS];
++	u64 fp_val[MAX_MODIFY_REGS][2];
++};
++
++struct nb9_rot {
++	u32 rot[3];
++	u32 stack_rot[STACK_ROT_MAX];
++	u32 stack_count;
++	u32 stack_offset;
++};
++
++struct nb9_hit {
++	s32 task_id;
++	u64 hit_addr;
++	u64 hit_time;
++	struct REGS_INFO regs;
++};
++
++struct nb9_bp {
++	struct list_head node;
++	bool is_brk;
++	bool is_hook;
++	bool enabled;
++
++	s32 pid;
++	u64 addr;
++	s32 type;
++	s32 len;
++
++	struct task_struct *task;
++	struct perf_event *ev;
++
++	struct nb9_regcfg cfg;
++	struct nb9_rot rot;
++
++	u64 hit_count;
++	u64 captured_x0;
++	u64 last_regs[31];
++	struct REGS_INFO last_ptregs;
++
++	struct nb9_hit hits[NB9_MAX_HITS];
++	int hit_head;
++	int hit_cnt;
++
++	spinlock_t lock;
++};
++
++extern struct nb9_bp *nb9_hook_bp;
++int nb9_page_set_writable(unsigned long addr, bool writable);
++void nb9_bp_overflow(struct perf_event *ev, struct perf_sample_data *data,
++		     struct pt_regs *regs);
++
++extern struct mutex nb9_cmd_mutex;
++
++bool nb9_stealth_is_enabled(void);
++int  nb9_stealth_enable(void);
++int  nb9_stealth_disable(void);
++
++#define NB9_LOG(fmt, ...)                                                    \
++	do {                                                                 \
++		if (!nb9_stealth_is_enabled())                               \
++			pr_info(fmt, ##__VA_ARGS__);                         \
++	} while (0)
++#define NB9_WARN(fmt, ...)                                                   \
++	do {                                                                 \
++		if (!nb9_stealth_is_enabled())                               \
++			pr_warn(fmt, ##__VA_ARGS__);                         \
++	} while (0)
++#define NB9_ERR(fmt, ...)                                                    \
++	do {                                                                 \
++		if (!nb9_stealth_is_enabled())                               \
++			pr_err(fmt, ##__VA_ARGS__);                          \
++	} while (0)
++
++struct nb9_bp *nb9_bp_find(s32 pid, u64 addr, bool is_brk, bool is_hook);
++struct nb9_bp *nb9_bp_create(s32 pid, u64 addr, s32 type, s32 len,
++			     bool is_brk, bool is_hook);
++void nb9_bp_destroy(struct nb9_bp *bp);
++int  nb9_bp_enable(struct nb9_bp *bp);
++int  nb9_bp_disable(struct nb9_bp *bp);
++void nb9_bp_clear(bool is_brk, bool is_hook);
++void nb9_bp_apply_info(struct nb9_bp *bp, const HW_BP_INFO *info);
++long nb9_bp_get_hits(bool is_brk, s32 pid, u64 addr, u64 ubuf, s32 out_len,
++		     s32 *real_count);
++
++struct task_struct *nb9_task_get(s32 pid);
++void nb9_task_put(struct task_struct *task);
++long nb9_cmd_copy(bool write, bool safe, u64 uarg);
++long nb9_cmd_base(u64 uarg);
++long nb9_cmd_getpid(void);
++
++long nb9_cmd_bp_add(u64 uarg, bool is_brk);
++long nb9_cmd_bp_enable(u64 uarg, bool is_brk);
++long nb9_cmd_bp_disable(u64 uarg, bool is_brk);
++long nb9_cmd_bp_hits(u64 uarg, bool is_brk);
++
++int  nb9_proc_init(void);
++void nb9_proc_exit(void);
++long nb9_cmd_hide(void);
++long nb9_cmd_recover(void);
++
++long nb9_cmd_touch_init(u64 uarg);
++long nb9_cmd_touch_event(u64 uarg);
++long nb9_cmd_touch_destroy(void);
++void nb9_touch_exit(void);
++
++int  nb9_gyro_init(void);
++void nb9_gyro_exit(void);
++long nb9_cmd_gyro(u64 uarg);
++
++struct nb9_tracking_state {
++	bool active;
++	u64  bp_addr;
++	u32  x, y, z;
++};
++extern struct nb9_tracking_state nb9_tracking;
++
++long nb9_tracking_set(u64 uarg);
++void nb9_tracking_apply(struct pt_regs *regs, u64 addr);
++
++long nb9_cmd_hook_attach(u64 uarg);
++long nb9_cmd_hook_detach(void);
++long nb9_cmd_hook_set_rot(u64 uarg);
++long nb9_cmd_hook_status(u64 uarg);
++long nb9_cmd_hook_readreg(u64 uarg);
++
++#endif
+diff --git a/drivers/nb9/nb9_abi.h b/drivers/nb9/nb9_abi.h
+new file mode 100644
+index 000000000..43452713b
+--- /dev/null
++++ b/drivers/nb9/nb9_abi.h
+@@ -0,0 +1,254 @@
++/*
++ * SPDX-License-Identifier: MIT
++ * License: MIT
++ *
++ * nb9-hook
++ * Author: mahdi bin iqbal <islamdmahadi943@gmail.com>
++ * Copyright (c) 2026 mahdi bin iqbal <islamdmahadi943@gmail.com>
++ */
++
++#ifndef NB9_ABI_H
++#define NB9_ABI_H
++
++#include <linux/types.h>
++
++#define OP_CMD_READ                 601
++#define OP_CMD_WRITE                602
++#define OP_CMD_BASE                 603
++#define OP_CMD_GETPID               604
++#define OP_CMD_HIDE_PROCESS         605
++#define OP_CMD_UN_HOOK              606
++#define OP_CMD_RECOVER_PROCESS      607
++#define OP_CMD_GYRO                 608
++#define OP_CMD_HWBP_ADD             609
++#define OP_CMD_HWBP_GET_HITS        610
++#define OP_CMD_HWBP_ENABLE          611
++#define OP_CMD_HWBP_CLEAR           612
++#define OP_CMD_HWBP_DISABLE         613
++#define OP_CMD_UPDATE_TRACKING      614
++#define OP_CMD_HOOK_ATTACH          615
++#define OP_CMD_HOOK_DETACH          616
++#define OP_CMD_HOOK_SET_ROT         617
++#define OP_CMD_HOOK_STATUS          618
++#define OP_CMD_HOOK_READREG         619
++#define OP_CMD_READ_SAFE            620
++#define OP_CMD_WRITE_SAFE           621
++#define OP_CMD_BRK_ADD              622
++#define OP_CMD_BRK_GET_HITS         623
++#define OP_CMD_BRK_ENABLE           624
++#define OP_CMD_BRK_CLEAR            625
++#define OP_CMD_BRK_DISABLE          626
++#define OP_CMD_BRK_UPDATE_TRACKING  627
++#define OP_CMD_TOUCH_INIT           628
++#define OP_CMD_TOUCH_EVENT          629
++#define OP_CMD_TOUCH_DESTROY        630
++#define OP_CMD_BYPASS             631
++
++#define OP_CMD_STEALTH_OFF        632
++
++#define MAX_MODIFY_REGS     10
++#define BRK_MAX_HIT_RECORDS 16
++#define STACK_ROT_MAX       12
++
++#define HW_BP_TYPE_R    1
++#define HW_BP_TYPE_W    2
++#define HW_BP_TYPE_RW   3
++#define HW_BP_TYPE_X    4
++#define BRK_BP_TYPE_X   4
++
++#define GYRO_MASK_GYRO  (1u << 0)
++#define GYRO_MASK_UNCAL (1u << 1)
++#define GYRO_MASK_ALL   (GYRO_MASK_GYRO | GYRO_MASK_UNCAL)
++
++#define NB9_TOUCH_SLOTS 10
++#define NB9_TOUCH_MASK  ((1U << NB9_TOUCH_SLOTS) - 1U)
++
++typedef struct _TRACKING_DATA {
++	u8        is_active;
++	u8        pad0[7];
++	u64       bp_addr;
++	float     x;
++	float     y;
++	float     z;
++	u32       pad1;
++} TRACKING_DATA;
++
++typedef struct _HW_BP_INFO {
++	s32       pid;
++	s32       pad0;
++	u64       addr;
++	s32       type;
++	s32       len;
++
++	u8        is_write_gp_regs;
++	u8        pad1[3];
++	s32       gp_reg_count;
++	s32       gp_reg_indices[MAX_MODIFY_REGS];
++	u64       gp_reg_values[MAX_MODIFY_REGS];
++
++	u8        is_write_fp_regs;
++	u8        pad2[3];
++	s32       fp_reg_count;
++	s32       fp_reg_indices[MAX_MODIFY_REGS];
++	u64       fp_reg_values[MAX_MODIFY_REGS][2];
++} HW_BP_INFO;
++
++typedef struct _BRK_BP_INFO {
++	s32       pid;
++	s32       pad0;
++	u64       addr;
++	s32       type;
++	s32       len;
++
++	u8        is_write_gp_regs;
++	u8        pad1[3];
++	s32       gp_reg_count;
++	s32       gp_reg_indices[MAX_MODIFY_REGS];
++	u64       gp_reg_values[MAX_MODIFY_REGS];
++
++	u8        is_write_fp_regs;
++	u8        pad2[3];
++	s32       fp_reg_count;
++	s32       fp_reg_indices[MAX_MODIFY_REGS];
++	u64       fp_reg_values[MAX_MODIFY_REGS][2];
++} BRK_BP_INFO;
++
++struct REGS_INFO {
++	u64 regs[31];
++	u64 sp;
++	u64 pc;
++	u64 pstate;
++};
++
++struct HWBP_HIT_ITEM {
++	s32       task_id;
++	s32       pad0;
++	u64       hit_addr;
++	u64       hit_time;
++	struct REGS_INFO regs_info;
++};
++
++typedef struct _HWBP_HIT_ARGS {
++	s32       pid;
++	s32       pad0;
++	u64       addr;
++	u64       out_buf;
++	s32       out_len;
++	s32       real_count;
++} HWBP_HIT_ARGS;
++
++struct BRK_HIT_ITEM {
++	s32       task_id;
++	s32       pad0;
++	u64       hit_addr;
++	u64       hit_time;
++	struct REGS_INFO regs_info;
++};
++
++typedef struct _BRK_HIT_ARGS {
++	s32       pid;
++	s32       pad0;
++	u64       addr;
++	u64       out_buf;
++	s32       out_len;
++	s32       real_count;
++} BRK_HIT_ARGS;
++
++typedef struct _COPY_MEMORY {
++	s32       pid;
++	s32       pad0;
++	u64       addr;
++	u64       buffer;
++	u64       size;
++} COPY_MEMORY;
++
++typedef struct _MODULE_BASE {
++	s32       pid;
++	s32       pad0;
++	u64       name;
++	u64       base;
++	s16       index;
++	s16       pad1[3];
++} MODULE_BASE;
++
++typedef struct _HOOK_ATTACH {
++	s32       pid;
++	s32       pad0;
++	u64       target_addr;
++} HOOK_ATTACH;
++
++typedef struct _HOOK_SET_ROT {
++	u32       rot[3];
++	u32       stack_rot[STACK_ROT_MAX];
++	u32       stack_count;
++	u32       stack_offset;
++} HOOK_SET_ROT;
++
++typedef struct _HOOK_STATUS {
++	u8        active;
++	u8        armed;
++	u8        pad0[2];
++	s32       pid;
++	u64       vaddr;
++	u64       target_addr;
++	u32       rot[3];
++	u32       stack_rot[3];
++	u32       stack_count;
++	u32       stack_offset;
++	u64       hit_count;
++	u64       captured_x0;
++} HOOK_STATUS;
++
++typedef struct _HOOK_READ_REG {
++	u32       reg_idx;
++	u32       pad0;
++	u64       value;
++	u64       hit_count;
++} HOOK_READ_REG;
++
++struct gyro_config_cmd {
++	s32       enable;
++	u32       type_mask;
++	float     x;
++	float     y;
++	float     z;
++};
++
++struct touch_init {
++	s32       max_x;
++	s32       max_y;
++};
++
++enum touch_command {
++	TOUCH_DOWN = 1,
++	TOUCH_MOVE = 2,
++	TOUCH_UP   = 3,
++};
++
++struct touch_event {
++	u32       command;
++	u32       x;
++	u32       y;
++	u16       slot_mask;
++	u16       reserved;
++};
++
++#define NB9_ABI_CHECKS()                                                     \
++	BUILD_BUG_ON(sizeof(COPY_MEMORY) != 32);                             \
++	BUILD_BUG_ON(sizeof(MODULE_BASE) != 32);                             \
++	BUILD_BUG_ON(sizeof(TRACKING_DATA) != 32);                           \
++	BUILD_BUG_ON(sizeof(HW_BP_INFO) != 360);                             \
++	BUILD_BUG_ON(sizeof(BRK_BP_INFO) != 360);                            \
++	BUILD_BUG_ON(sizeof(struct HWBP_HIT_ITEM) != 296);                   \
++	BUILD_BUG_ON(sizeof(struct BRK_HIT_ITEM) != 296);                    \
++	BUILD_BUG_ON(sizeof(HWBP_HIT_ARGS) != 32);                           \
++	BUILD_BUG_ON(sizeof(BRK_HIT_ARGS) != 32);                            \
++	BUILD_BUG_ON(sizeof(HOOK_ATTACH) != 16);                             \
++	BUILD_BUG_ON(sizeof(HOOK_SET_ROT) != 68);                            \
++	BUILD_BUG_ON(sizeof(HOOK_STATUS) != 72);                             \
++	BUILD_BUG_ON(sizeof(HOOK_READ_REG) != 24);                           \
++	BUILD_BUG_ON(sizeof(struct gyro_config_cmd) != 20);                  \
++	BUILD_BUG_ON(sizeof(struct touch_init) != 8);                        \
++	BUILD_BUG_ON(sizeof(struct touch_event) != 16)
++
++#endif
+diff --git a/drivers/nb9/nb9_bp.c b/drivers/nb9/nb9_bp.c
+new file mode 100644
+index 000000000..ca073dd7f
+--- /dev/null
++++ b/drivers/nb9/nb9_bp.c
+@@ -0,0 +1,455 @@
++/*
++ * SPDX-License-Identifier: MIT
++ * License: MIT
++ *
++ * nb9-hook
++ * Author: mahdi bin iqbal <islamdmahadi943@gmail.com>
++ * Copyright (c) 2026 mahdi bin iqbal <islamdmahadi943@gmail.com>
++ */
++
++#include <linux/module.h>
++#include <linux/kernel.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++#include <linux/err.h>
++#include <linux/mutex.h>
++#include <linux/list.h>
++#include <linux/spinlock.h>
++#include <linux/perf_event.h>
++#include <linux/hw_breakpoint.h>
++#include <linux/sched.h>
++
++#include "nb9.h"
++
++static LIST_HEAD(nb9_bps);
++static DEFINE_MUTEX(nb9_bps_mutex);
++DEFINE_MUTEX(nb9_cmd_mutex);
++
++struct nb9_bp *nb9_hook_bp;
++
++static int nb9_bp_type_to_hw(s32 type)
++{
++	switch (type) {
++	case HW_BP_TYPE_R:
++		return HW_BREAKPOINT_R;
++	case HW_BP_TYPE_W:
++		return HW_BREAKPOINT_W;
++	case HW_BP_TYPE_RW:
++		return HW_BREAKPOINT_RW;
++	case HW_BP_TYPE_X:
++		return HW_BREAKPOINT_X;
++	default:
++		return -1;
++	}
++}
++
++struct nb9_bp *nb9_bp_find(s32 pid, u64 addr, bool is_brk, bool is_hook)
++{
++	struct nb9_bp *bp;
++
++	list_for_each_entry(bp, &nb9_bps, node) {
++		if (bp->pid == pid && bp->addr == addr &&
++		    bp->is_brk == is_brk && bp->is_hook == is_hook)
++			return bp;
++	}
++	return NULL;
++}
++
++struct nb9_bp *nb9_bp_create(s32 pid, u64 addr, s32 type, s32 len,
++			     bool is_brk, bool is_hook)
++{
++	struct nb9_bp *bp;
++	struct task_struct *task;
++
++	if (pid <= 0 || !addr)
++		return ERR_PTR(-EINVAL);
++	if (nb9_bp_type_to_hw(type) < 0)
++		return ERR_PTR(-EINVAL);
++	if (type == HW_BP_TYPE_X && (addr & 3))
++		return ERR_PTR(-EINVAL);
++
++	task = nb9_task_get(pid);
++	if (!task)
++		return ERR_PTR(-ESRCH);
++
++	bp = kzalloc(sizeof(*bp), GFP_KERNEL);
++	if (!bp) {
++		nb9_task_put(task);
++		return ERR_PTR(-ENOMEM);
++	}
++
++	bp->pid = pid;
++	bp->addr = addr;
++	bp->type = type;
++	bp->len = len;
++	bp->task = task;
++	bp->is_brk = is_brk;
++	bp->is_hook = is_hook;
++	spin_lock_init(&bp->lock);
++	INIT_LIST_HEAD(&bp->node);
++
++	mutex_lock(&nb9_bps_mutex);
++	if (nb9_bp_find(pid, addr, is_brk, is_hook)) {
++		mutex_unlock(&nb9_bps_mutex);
++		nb9_task_put(task);
++		kfree(bp);
++		return ERR_PTR(-EEXIST);
++	}
++	list_add_tail(&bp->node, &nb9_bps);
++	mutex_unlock(&nb9_bps_mutex);
++
++	return bp;
++}
++
++void nb9_bp_destroy(struct nb9_bp *bp)
++{
++	if (!bp)
++		return;
++
++	mutex_lock(&nb9_bps_mutex);
++	list_del_init(&bp->node);
++	if (bp->ev) {
++		perf_event_disable(bp->ev);
++		unregister_hw_breakpoint(bp->ev);
++		bp->ev = NULL;
++	}
++	nb9_task_put(bp->task);
++	bp->task = NULL;
++	if (bp == nb9_hook_bp)
++		nb9_hook_bp = NULL;
++	mutex_unlock(&nb9_bps_mutex);
++
++	kfree(bp);
++}
++
++int nb9_bp_enable(struct nb9_bp *bp)
++{
++	struct perf_event_attr attr;
++	struct perf_event *ev;
++	int hw_type;
++
++	if (!bp)
++		return -ENOENT;
++
++	if (bp->ev) {
++		perf_event_enable(bp->ev);
++		bp->enabled = true;
++		return 0;
++	}
++
++	hw_type = nb9_bp_type_to_hw(bp->type);
++	if (hw_type < 0)
++		return -EINVAL;
++
++	memset(&attr, 0, sizeof(attr));
++	attr.type = PERF_TYPE_BREAKPOINT;
++	attr.size = sizeof(attr);
++	attr.bp_type = hw_type;
++	attr.bp_addr = bp->addr;
++	if (hw_type == HW_BREAKPOINT_X)
++		attr.bp_len = HW_BREAKPOINT_LEN_4;
++	else
++		attr.bp_len = bp->len ? bp->len : HW_BREAKPOINT_LEN_4;
++	attr.disabled = 1;
++	attr.exclude_kernel = 1;
++	attr.exclude_hv = 1;
++	attr.pinned = 0;
++
++	ev = register_user_hw_breakpoint(&attr, nb9_bp_overflow, bp, bp->task);
++	if (IS_ERR(ev))
++		return PTR_ERR(ev);
++
++	bp->ev = ev;
++	perf_event_enable(ev);
++	bp->enabled = true;
++	return 0;
++}
++
++int nb9_bp_disable(struct nb9_bp *bp)
++{
++	if (!bp)
++		return -ENOENT;
++	if (bp->ev)
++		perf_event_disable(bp->ev);
++	bp->enabled = false;
++	return 0;
++}
++
++void nb9_bp_clear(bool is_brk, bool is_hook)
++{
++	struct nb9_bp *bp, *tmp;
++
++	mutex_lock(&nb9_bps_mutex);
++	list_for_each_entry_safe(bp, tmp, &nb9_bps, node) {
++		if (bp->is_brk == is_brk && bp->is_hook == is_hook) {
++			list_del(&bp->node);
++			mutex_unlock(&nb9_bps_mutex);
++			if (bp->ev) {
++				perf_event_disable(bp->ev);
++				unregister_hw_breakpoint(bp->ev);
++			}
++			nb9_task_put(bp->task);
++			if (bp == nb9_hook_bp)
++				nb9_hook_bp = NULL;
++			kfree(bp);
++			mutex_lock(&nb9_bps_mutex);
++		}
++	}
++	mutex_unlock(&nb9_bps_mutex);
++}
++
++void nb9_bp_apply_info(struct nb9_bp *bp, const HW_BP_INFO *info)
++{
++	struct nb9_regcfg cfg;
++	unsigned long flags;
++	int n;
++
++	if (!bp || !info)
++		return;
++
++	memset(&cfg, 0, sizeof(cfg));
++
++	cfg.write_gp = info->is_write_gp_regs ? 1 : 0;
++	n = info->gp_reg_count;
++	if (n < 0)
++		n = 0;
++	if (n > MAX_MODIFY_REGS)
++		n = MAX_MODIFY_REGS;
++	cfg.gp_count = n;
++	memcpy(cfg.gp_idx, info->gp_reg_indices, sizeof(cfg.gp_idx));
++	memcpy(cfg.gp_val, info->gp_reg_values, sizeof(cfg.gp_val));
++
++	cfg.write_fp = info->is_write_fp_regs ? 1 : 0;
++	n = info->fp_reg_count;
++	if (n < 0)
++		n = 0;
++	if (n > MAX_MODIFY_REGS)
++		n = MAX_MODIFY_REGS;
++	cfg.fp_count = n;
++	memcpy(cfg.fp_idx, info->fp_reg_indices, sizeof(cfg.fp_idx));
++	memcpy(cfg.fp_val, info->fp_reg_values, sizeof(cfg.fp_val));
++
++	spin_lock_irqsave(&bp->lock, flags);
++	memcpy(&bp->cfg, &cfg, sizeof(cfg));
++	spin_unlock_irqrestore(&bp->lock, flags);
++}
++
++void nb9_bp_overflow(struct perf_event *ev, struct perf_sample_data *data,
++		     struct pt_regs *regs)
++{
++	struct nb9_bp *bp = ev ? ev->overflow_handler_context : NULL;
++	struct nb9_hit *h;
++	unsigned long flags;
++	int i;
++
++	if (!bp)
++		return;
++
++	spin_lock_irqsave(&bp->lock, flags);
++
++	bp->hit_count++;
++	bp->captured_x0 = regs ? regs->regs[0] : 0;
++
++	if (regs) {
++		if (bp->hit_cnt < NB9_MAX_HITS)
++			bp->hit_cnt++;
++		h = &bp->hits[bp->hit_head];
++		bp->hit_head = (bp->hit_head + 1) % NB9_MAX_HITS;
++
++		h->task_id = current->pid;
++		h->hit_addr = bp->addr;
++		h->hit_time = ktime_to_ns(ktime_get());
++		for (i = 0; i < 31; i++) {
++			h->regs.regs[i] = regs->regs[i];
++			bp->last_regs[i] = regs->regs[i];
++		}
++		h->regs.sp = regs->sp;
++		h->regs.pc = regs->pc;
++		h->regs.pstate = regs->pstate;
++		bp->last_ptregs = h->regs;
++
++		if (bp->cfg.write_gp) {
++			for (i = 0; i < bp->cfg.gp_count; i++) {
++				int idx = bp->cfg.gp_idx[i];
++
++				if (idx >= 0 && idx < 31)
++					regs->regs[idx] = bp->cfg.gp_val[i];
++			}
++		}
++
++		if (bp->is_hook && bp->rot.rot[2] == 4 &&
++		    bp->rot.stack_count >= 3) {
++			u32 cnt = bp->rot.stack_count;
++
++			if (cnt > STACK_ROT_MAX)
++				cnt = STACK_ROT_MAX;
++			for (i = 0; (u32)(i + 2) < cnt; i += 3) {
++				u32 idx = bp->rot.stack_rot[i];
++				u32 val = bp->rot.stack_rot[i + 1];
++				u32 width = bp->rot.stack_rot[i + 2];
++
++				if (idx >= 31)
++					continue;
++				if (width == 1)
++					regs->regs[idx] =
++						(regs->regs[idx] &
++						 ~0xffffffffULL) | val;
++				else
++					regs->regs[idx] = val;
++			}
++		}
++
++		nb9_tracking_apply(regs, bp->addr);
++	}
++
++	spin_unlock_irqrestore(&bp->lock, flags);
++}
++
++long nb9_bp_get_hits(bool is_brk, s32 pid, u64 addr, u64 ubuf, s32 out_len,
++		     s32 *real_count)
++{
++	struct nb9_bp *bp;
++	struct HWBP_HIT_ITEM *tmp;
++	int n, start, i;
++
++	if (real_count)
++		*real_count = 0;
++	if (!ubuf || out_len <= 0)
++		return -EINVAL;
++
++	mutex_lock(&nb9_bps_mutex);
++	bp = nb9_bp_find(pid, addr, is_brk, false);
++	if (!bp) {
++		mutex_unlock(&nb9_bps_mutex);
++		return -ENOENT;
++	}
++
++	spin_lock_irq(&bp->lock);
++	n = min_t(int, bp->hit_cnt, out_len);
++	n = min_t(int, n, NB9_MAX_HITS);
++	start = (bp->hit_head - n + NB9_MAX_HITS) % NB9_MAX_HITS;
++	tmp = kmalloc_array(n ? n : 1, sizeof(*tmp), GFP_ATOMIC);
++	if (!tmp) {
++		spin_unlock_irq(&bp->lock);
++		mutex_unlock(&nb9_bps_mutex);
++		return -ENOMEM;
++	}
++	for (i = 0; i < n; i++) {
++		struct nb9_hit *h = &bp->hits[(start + i) % NB9_MAX_HITS];
++
++		tmp[i].task_id = h->task_id;
++		tmp[i].pad0 = 0;
++		tmp[i].hit_addr = h->hit_addr;
++		tmp[i].hit_time = h->hit_time;
++		memcpy(&tmp[i].regs_info, &h->regs, sizeof(h->regs));
++	}
++	spin_unlock_irq(&bp->lock);
++	mutex_unlock(&nb9_bps_mutex);
++
++	if (n && copy_to_user((void __user *)ubuf, tmp,
++			      n * sizeof(*tmp))) {
++		kfree(tmp);
++		return -EFAULT;
++	}
++	kfree(tmp);
++	if (real_count)
++		*real_count = n;
++	return 0;
++}
++
++long nb9_cmd_bp_add(u64 uarg, bool is_brk)
++{
++	HW_BP_INFO info;
++	struct nb9_bp *bp;
++
++	if (!uarg)
++		return -EINVAL;
++	if (copy_from_user(&info, (void __user *)uarg, sizeof(info)))
++		return -EFAULT;
++
++	if (info.pid <= 0 || !info.addr)
++		return -EINVAL;
++	if (is_brk) {
++		if (info.type != BRK_BP_TYPE_X || info.len != 4 ||
++		    (info.addr & 3))
++			return -EINVAL;
++	}
++
++	bp = nb9_bp_find(info.pid, info.addr, is_brk, false);
++	if (!bp) {
++		bp = nb9_bp_create(info.pid, info.addr, info.type,
++				   is_brk ? 4 : info.len, is_brk, false);
++		if (IS_ERR(bp))
++			return PTR_ERR(bp);
++	}
++	nb9_bp_apply_info(bp, &info);
++	return 0;
++}
++
++long nb9_cmd_bp_enable(u64 uarg, bool is_brk)
++{
++	HW_BP_INFO info;
++	struct nb9_bp *bp;
++
++	if (!uarg)
++		return -EINVAL;
++	if (copy_from_user(&info, (void __user *)uarg, sizeof(info)))
++		return -EFAULT;
++
++	if (info.pid <= 0 || !info.addr)
++		return -EINVAL;
++	if (is_brk) {
++		if (info.type != BRK_BP_TYPE_X || (info.addr & 3))
++			return -EINVAL;
++	}
++
++	bp = nb9_bp_find(info.pid, info.addr, is_brk, false);
++	if (!bp) {
++		bp = nb9_bp_create(info.pid, info.addr, info.type,
++				   is_brk ? 4 : info.len, is_brk, false);
++		if (IS_ERR(bp))
++			return PTR_ERR(bp);
++	}
++	nb9_bp_apply_info(bp, &info);
++	return nb9_bp_enable(bp);
++}
++
++long nb9_cmd_bp_disable(u64 uarg, bool is_brk)
++{
++	HW_BP_INFO info;
++	struct nb9_bp *bp;
++
++	if (!uarg)
++		return -EINVAL;
++	if (copy_from_user(&info, (void __user *)uarg, sizeof(info)))
++		return -EFAULT;
++
++	bp = nb9_bp_find(info.pid, info.addr, is_brk, false);
++	if (!bp)
++		return -ENOENT;
++	return nb9_bp_disable(bp);
++}
++
++long nb9_cmd_bp_hits(u64 uarg, bool is_brk)
++{
++	HWBP_HIT_ARGS args;
++	long ret;
++	s32 real = 0;
++
++	if (!uarg)
++		return -EINVAL;
++	if (copy_from_user(&args, (void __user *)uarg, sizeof(args)))
++		return -EFAULT;
++	if (!args.out_buf || args.out_len <= 0)
++		return -EINVAL;
++
++	ret = nb9_bp_get_hits(is_brk, args.pid, args.addr, args.out_buf,
++			      args.out_len, &real);
++	if (ret)
++		return ret;
++
++	args.real_count = real;
++	if (copy_to_user((void __user *)uarg, &args, sizeof(args)))
++		return -EFAULT;
++	return 0;
++}
+diff --git a/drivers/nb9/nb9_entry.S b/drivers/nb9/nb9_entry.S
+new file mode 100644
+index 000000000..d68e7eb17
+--- /dev/null
++++ b/drivers/nb9/nb9_entry.S
+@@ -0,0 +1,29 @@
++/*
++ * SPDX-License-Identifier: MIT
++ * License: MIT
++ *
++ * nb9-hook
++ * Author: mahdi bin iqbal <islamdmahadi943@gmail.com>
++ * Copyright (c) 2026 mahdi bin iqbal <islamdmahadi943@gmail.com>
++ */
++
++#include <linux/linkage.h>
++
++#define NB9_CMD_LO 601
++#define NB9_CMD_HI 632
++
++	.text
++ENTRY(nb9_entry)
++	ldr	x1, [x0, #8]
++	sub	x1, x1, #NB9_CMD_LO
++	cmp	x1, #(NB9_CMD_HI - NB9_CMD_LO)
++	b.hi	1f
++
++	b	nb9_dispatch_regs
++
++1:
++
++	adrp	x16, nb9_orig_ioctl
++	ldr	x16, [x16, #:lo12:nb9_orig_ioctl]
++	br	x16
++ENDPROC(nb9_entry)
+diff --git a/drivers/nb9/nb9_gyro.c b/drivers/nb9/nb9_gyro.c
+new file mode 100644
+index 000000000..3e4104454
+--- /dev/null
++++ b/drivers/nb9/nb9_gyro.c
+@@ -0,0 +1,240 @@
++/*
++ * SPDX-License-Identifier: MIT
++ * License: MIT
++ *
++ * nb9-hook
++ * Author: mahdi bin iqbal <islamdmahadi943@gmail.com>
++ * Copyright (c) 2026 mahdi bin iqbal <islamdmahadi943@gmail.com>
++ */
++
++#include <linux/module.h>
++#include <linux/kernel.h>
++#include <linux/kprobes.h>
++#include <linux/input.h>
++#include <linux/device.h>
++#include <linux/spinlock.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++
++#include "nb9.h"
++
++static struct input_dev *nb9_gyro_dev;
++static bool nb9_gyro_on;
++static bool nb9_gyro_kp_ok;
++static struct gyro_config_cmd nb9_gyro_cfg;
++static DEFINE_SPINLOCK(nb9_gyro_lock);
++
++struct nb9_gpick {
++	struct input_dev *best;
++	int best_score;
++};
++
++static int nb9_gyro_score(const char *name)
++{
++	int score = 0;
++
++	if (!name)
++		return 0;
++	if (strstr(name, "gyro"))
++		score += 20;
++	if (strstr(name, "accel"))
++		score += 15;
++	if (strstr(name, "gsensor"))
++		score += 10;
++	if (strstr(name, "sensor"))
++		score += 5;
++	if (strstr(name, "magn"))
++		score -= 10;
++	return score;
++}
++
++static int nb9_pick_gyro(struct device *dev, void *data)
++{
++	struct input_dev *idev = to_input_dev(dev);
++	struct nb9_gpick *p = data;
++	int score;
++
++	if (!idev)
++		return 0;
++	if (!test_bit(EV_ABS, idev->evbit) && !test_bit(EV_REL, idev->evbit))
++		return 0;
++	if (!test_bit(ABS_X, idev->absbit) &&
++	    !test_bit(REL_X, idev->relbit))
++		return 0;
++
++	score = nb9_gyro_score(idev->name);
++	if (score <= 0)
++		return 0;
++
++	if (score > p->best_score) {
++		input_put_device(p->best);
++		p->best = input_get_device(idev);
++		p->best_score = score;
++	}
++	return 0;
++}
++
++static s32 nb9_float_milli(u32 bits)
++{
++	int sign = (bits >> 31) & 1;
++	int exp = (bits >> 23) & 0xff;
++	s64 mant;
++	int shift;
++
++	if (exp == 0)
++		return 0;
++	if (exp == 0xff)
++		return sign ? -1000000 : 1000000;
++
++	mant = (s64)((bits & 0x7fffff) | 0x800000) * 1000;
++	shift = exp - 127 - 23;
++	if (shift > 0) {
++		if (shift > 20)
++			mant = 0x7fffffffffffffffLL;
++		else
++			mant <<= shift;
++	} else if (shift < 0) {
++		int s = -shift;
++
++		if (s > 40)
++			mant = 0;
++		else
++			mant >>= s;
++	}
++	if (mant > 0x7fffffff)
++		mant = 0x7fffffff;
++	if (mant < -0x7fffffff)
++		mant = -0x7fffffff;
++	return sign ? (s32)-mant : (s32)mant;
++}
++
++static int nb9_gyro_pre(struct kprobe *p, struct pt_regs *regs)
++{
++	struct input_dev *dev;
++	unsigned int type, code;
++	s32 vx = 0, vy = 0, vz = 0;
++	bool on;
++	unsigned long flags;
++	u32 bx, by, bz;
++
++	if (!READ_ONCE(nb9_gyro_kp_ok))
++		return 0;
++
++	spin_lock_irqsave(&nb9_gyro_lock, flags);
++	on = nb9_gyro_on;
++	memcpy(&bx, &nb9_gyro_cfg.x, sizeof(bx));
++	memcpy(&by, &nb9_gyro_cfg.y, sizeof(by));
++	memcpy(&bz, &nb9_gyro_cfg.z, sizeof(bz));
++	spin_unlock_irqrestore(&nb9_gyro_lock, flags);
++
++	if (!on)
++		return 0;
++
++	vx = nb9_float_milli(bx);
++	vy = nb9_float_milli(by);
++	vz = nb9_float_milli(bz);
++
++	dev = (struct input_dev *)(unsigned long)regs->regs[0];
++	if (!dev || dev != READ_ONCE(nb9_gyro_dev))
++		return 0;
++
++	type = (unsigned int)regs->regs[1];
++	code = (unsigned int)regs->regs[2];
++
++	if (type == EV_ABS) {
++		if (code == ABS_X)
++			regs->regs[3] = (u32)vx;
++		else if (code == ABS_Y)
++			regs->regs[3] = (u32)vy;
++		else if (code == ABS_Z)
++			regs->regs[3] = (u32)vz;
++	} else if (type == EV_REL) {
++		if (code == REL_X)
++			regs->regs[3] = (u32)vx;
++		else if (code == REL_Y)
++			regs->regs[3] = (u32)vy;
++		else if (code == REL_Z)
++			regs->regs[3] = (u32)vz;
++	}
++	return 0;
++}
++
++static struct kprobe nb9_gyro_kp = {
++	.symbol_name = "input_event",
++	.pre_handler = nb9_gyro_pre,
++};
++
++static void nb9_gyro_drop(void)
++{
++	struct input_dev *old = READ_ONCE(nb9_gyro_dev);
++
++	if (!old)
++		return;
++	WRITE_ONCE(nb9_gyro_dev, NULL);
++	input_put_device(old);
++}
++
++int nb9_gyro_init(void)
++{
++	int ret;
++
++	memset(&nb9_gyro_cfg, 0, sizeof(nb9_gyro_cfg));
++	ret = register_kprobe(&nb9_gyro_kp);
++	if (ret) {
++		NB9_WARN(NB9_NAME ": input_event kprobe unavailable: %d\n", ret);
++		nb9_gyro_kp_ok = false;
++		return 0;
++	}
++	nb9_gyro_kp_ok = true;
++	return 0;
++}
++
++void nb9_gyro_exit(void)
++{
++	bool was_ok = nb9_gyro_kp_ok;
++
++	WRITE_ONCE(nb9_gyro_on, false);
++	WRITE_ONCE(nb9_gyro_kp_ok, false);
++	if (was_ok)
++		unregister_kprobe(&nb9_gyro_kp);
++	nb9_gyro_drop();
++}
++
++long nb9_cmd_gyro(u64 uarg)
++{
++	struct gyro_config_cmd cfg;
++	struct nb9_gpick pick = { NULL, 0 };
++
++	if (!uarg)
++		return -EINVAL;
++	if (copy_from_user(&cfg, (void __user *)uarg, sizeof(cfg)))
++		return -EFAULT;
++	if (!READ_ONCE(nb9_gyro_kp_ok))
++		return -EOPNOTSUPP;
++
++	if (!cfg.enable) {
++		unsigned long flags;
++
++		spin_lock_irqsave(&nb9_gyro_lock, flags);
++		nb9_gyro_on = false;
++		spin_unlock_irqrestore(&nb9_gyro_lock, flags);
++		return 0;
++	}
++
++	if (!READ_ONCE(nb9_gyro_dev)) {
++		class_for_each_device(&input_class, NULL, &pick, nb9_pick_gyro);
++		if (!pick.best)
++			return -ENODEV;
++		WRITE_ONCE(nb9_gyro_dev, pick.best);
++	}
++
++	{
++		unsigned long flags;
++
++		spin_lock_irqsave(&nb9_gyro_lock, flags);
++		nb9_gyro_cfg = cfg;
++		nb9_gyro_on = true;
++		spin_unlock_irqrestore(&nb9_gyro_lock, flags);
++	}
++	return 0;
++}
+diff --git a/drivers/nb9/nb9_hook.c b/drivers/nb9/nb9_hook.c
+new file mode 100644
+index 000000000..7789b3ba3
+--- /dev/null
++++ b/drivers/nb9/nb9_hook.c
+@@ -0,0 +1,132 @@
++/*
++ * SPDX-License-Identifier: MIT
++ * License: MIT
++ *
++ * nb9-hook
++ * Author: mahdi bin iqbal <islamdmahadi943@gmail.com>
++ * Copyright (c) 2026 mahdi bin iqbal <islamdmahadi943@gmail.com>
++ */
++
++#include <linux/module.h>
++#include <linux/kernel.h>
++#include <linux/sched.h>
++#include <linux/uaccess.h>
++#include <linux/err.h>
++#include <linux/spinlock.h>
++
++#include "nb9.h"
++
++long nb9_cmd_hook_attach(u64 uarg)
++{
++	HOOK_ATTACH a;
++	struct nb9_bp *bp;
++	int ret;
++
++	if (!uarg)
++		return -EINVAL;
++	if (copy_from_user(&a, (void __user *)uarg, sizeof(a)))
++		return -EFAULT;
++	if (a.pid <= 0 || !a.target_addr)
++		return -EINVAL;
++	if (a.target_addr & 3)
++		return -EINVAL;
++
++	if (nb9_hook_bp)
++		nb9_bp_destroy(nb9_hook_bp);
++
++	bp = nb9_bp_create(a.pid, a.target_addr, HW_BP_TYPE_X,
++			   HW_BREAKPOINT_LEN_4, false, true);
++	if (IS_ERR(bp))
++		return PTR_ERR(bp);
++
++	nb9_hook_bp = bp;
++	ret = nb9_bp_enable(bp);
++	if (ret) {
++		nb9_bp_destroy(bp);
++		return ret;
++	}
++	return 0;
++}
++
++long nb9_cmd_hook_detach(void)
++{
++	if (nb9_hook_bp)
++		nb9_bp_destroy(nb9_hook_bp);
++	return 0;
++}
++
++long nb9_cmd_hook_set_rot(u64 uarg)
++{
++	HOOK_SET_ROT r;
++	unsigned long flags;
++
++	if (!uarg)
++		return -EINVAL;
++	if (copy_from_user(&r, (void __user *)uarg, sizeof(r)))
++		return -EFAULT;
++	if (r.stack_count > STACK_ROT_MAX)
++		return -EINVAL;
++	if (!nb9_hook_bp)
++		return -ENOENT;
++
++	spin_lock_irqsave(&nb9_hook_bp->lock, flags);
++	memcpy(&nb9_hook_bp->rot, &r, sizeof(r));
++	spin_unlock_irqrestore(&nb9_hook_bp->lock, flags);
++	return 0;
++}
++
++long nb9_cmd_hook_status(u64 uarg)
++{
++	HOOK_STATUS st;
++	unsigned long flags;
++
++	if (!uarg)
++		return -EINVAL;
++
++	memset(&st, 0, sizeof(st));
++
++	if (nb9_hook_bp) {
++		spin_lock_irqsave(&nb9_hook_bp->lock, flags);
++		st.active = 1;
++		st.armed = nb9_hook_bp->enabled ? 1 : 0;
++		st.pid = nb9_hook_bp->pid;
++		st.vaddr = nb9_hook_bp->addr;
++		st.target_addr = nb9_hook_bp->addr;
++		memcpy(st.rot, nb9_hook_bp->rot.rot, sizeof(st.rot));
++		memcpy(st.stack_rot, nb9_hook_bp->rot.stack_rot,
++		       sizeof(st.stack_rot));
++		st.stack_count = nb9_hook_bp->rot.stack_count;
++		st.stack_offset = nb9_hook_bp->rot.stack_offset;
++		st.hit_count = nb9_hook_bp->hit_count;
++		st.captured_x0 = nb9_hook_bp->captured_x0;
++		spin_unlock_irqrestore(&nb9_hook_bp->lock, flags);
++	}
++
++	if (copy_to_user((void __user *)uarg, &st, sizeof(st)))
++		return -EFAULT;
++	return 0;
++}
++
++long nb9_cmd_hook_readreg(u64 uarg)
++{
++	HOOK_READ_REG rr;
++	unsigned long flags;
++
++	if (!uarg)
++		return -EINVAL;
++	if (copy_from_user(&rr, (void __user *)uarg, sizeof(rr)))
++		return -EFAULT;
++	if (rr.reg_idx > 30)
++		return -EINVAL;
++	if (!nb9_hook_bp)
++		return -ENOENT;
++
++	spin_lock_irqsave(&nb9_hook_bp->lock, flags);
++	rr.value = nb9_hook_bp->last_regs[rr.reg_idx];
++	rr.hit_count = nb9_hook_bp->hit_count;
++	spin_unlock_irqrestore(&nb9_hook_bp->lock, flags);
++
++	if (copy_to_user((void __user *)uarg, &rr, sizeof(rr)))
++		return -EFAULT;
++	return 0;
++}
+diff --git a/drivers/nb9/nb9_main.c b/drivers/nb9/nb9_main.c
+new file mode 100644
+index 000000000..8d8784e7a
+--- /dev/null
++++ b/drivers/nb9/nb9_main.c
+@@ -0,0 +1,322 @@
++/*
++ * SPDX-License-Identifier: MIT
++ * License: MIT
++ *
++ * nb9-hook
++ * Author: mahdi bin iqbal <islamdmahadi943@gmail.com>
++ * Copyright (c) 2026 mahdi bin iqbal <islamdmahadi943@gmail.com>
++ */
++
++#include <linux/module.h>
++#include <linux/kernel.h>
++#include <linux/init.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++#include <linux/mm.h>
++#include <linux/sched.h>
++#include <linux/err.h>
++#include <linux/delay.h>
++#include <linux/jiffies.h>
++#include <linux/atomic.h>
++#include <linux/mutex.h>
++#include <asm/syscall.h>
++#include <asm/unistd.h>
++#include <asm/pgtable.h>
++#include <asm/tlbflush.h>
++
++#include "nb9.h"
++
++extern const syscall_fn_t sys_call_table[];
++
++syscall_fn_t nb9_orig_ioctl;
++static bool nb9_installed;
++static atomic_t nb9_active = ATOMIC_INIT(0);
++
++extern long nb9_entry(const struct pt_regs *regs);
++long nb9_dispatch_regs(const struct pt_regs *regs);
++
++static u64 nb9_saved_entry;
++static bool nb9_saved_is_pmd;
++static unsigned long nb9_saved_addr;
++static bool nb9_saved_valid;
++
++int nb9_page_set_writable(unsigned long addr, bool writable)
++{
++	pgd_t *pgd;
++	p4d_t *p4d;
++	pud_t *pud;
++	pmd_t *pmd;
++
++	pgd = pgd_offset_k(addr);
++	if (pgd_none(*pgd) || pgd_bad(*pgd))
++		return -EFAULT;
++
++	p4d = p4d_offset(pgd, addr);
++	if (p4d_none(*p4d) || p4d_bad(*p4d))
++		return -EFAULT;
++
++	pud = pud_offset(p4d, addr);
++	if (pud_none(*pud))
++		return -EFAULT;
++
++	pmd = pmd_offset(pud, addr);
++	if (pmd_none(*pmd))
++		return -EFAULT;
++
++	if (pmd_sect(*pmd)) {
++		pmd_t p = READ_ONCE(*pmd);
++
++		if (writable) {
++			if (!nb9_saved_valid || nb9_saved_addr != addr) {
++				nb9_saved_entry = pmd_val(p);
++				nb9_saved_is_pmd = true;
++				nb9_saved_addr = addr;
++				nb9_saved_valid = true;
++			}
++			p = pmd_mkwrite(p);
++		} else if (nb9_saved_valid && nb9_saved_is_pmd &&
++			   nb9_saved_addr == addr) {
++			p = __pmd(nb9_saved_entry);
++		} else {
++			p = pmd_wrprotect(p);
++		}
++		set_pmd(pmd, p);
++	} else {
++		pte_t *pte;
++		pte_t p;
++
++		pte = pte_offset_kernel(pmd, addr);
++		if (pte_none(*pte) || !pte_present(*pte))
++			return -EFAULT;
++
++		p = READ_ONCE(*pte);
++		if (writable) {
++			if (!nb9_saved_valid || nb9_saved_addr != addr) {
++				nb9_saved_entry = pte_val(p);
++				nb9_saved_is_pmd = false;
++				nb9_saved_addr = addr;
++				nb9_saved_valid = true;
++			}
++			p = pte_mkwrite(p);
++		} else if (nb9_saved_valid && !nb9_saved_is_pmd &&
++			   nb9_saved_addr == addr) {
++			p = __pte(nb9_saved_entry);
++		} else {
++			p = pte_wrprotect(p);
++		}
++		set_pte(pte, p);
++	}
++
++	__flush_tlb_kernel_pgtable(addr);
++	return 0;
++}
++
++static int nb9_install_hook(void)
++{
++	unsigned long slot = (unsigned long)&sys_call_table[__NR_ioctl];
++	int ret;
++
++	if (nb9_installed)
++		return 0;
++
++	nb9_orig_ioctl = READ_ONCE(sys_call_table[__NR_ioctl]);
++	if (!nb9_orig_ioctl)
++		return -EINVAL;
++
++	ret = nb9_page_set_writable(slot, true);
++	if (ret)
++		return ret;
++
++	WRITE_ONCE(*(syscall_fn_t *)slot, nb9_entry);
++
++	if (nb9_page_set_writable(slot, false))
++		NB9_ERR(NB9_NAME ": .rodata left writable after install\n");
++	nb9_installed = true;
++	return 0;
++}
++
++static void nb9_uninstall_hook(void)
++{
++	unsigned long slot = (unsigned long)&sys_call_table[__NR_ioctl];
++
++	if (!nb9_installed)
++		return;
++
++	if (nb9_page_set_writable(slot, true) == 0) {
++		WRITE_ONCE(*(syscall_fn_t *)slot, nb9_orig_ioctl);
++		if (nb9_page_set_writable(slot, false)) {
++			NB9_ERR(NB9_NAME ": .rodata restore failed, retrying\n");
++			nb9_page_set_writable(slot, false);
++		}
++	}
++	nb9_installed = false;
++}
++
++static long nb9_dispatch(unsigned int cmd, u64 arg)
++{
++	switch (cmd) {
++	case OP_CMD_READ:
++		return nb9_cmd_copy(false, false, arg);
++	case OP_CMD_WRITE:
++		return nb9_cmd_copy(true, false, arg);
++	case OP_CMD_READ_SAFE:
++		return nb9_cmd_copy(false, true, arg);
++	case OP_CMD_WRITE_SAFE:
++		return nb9_cmd_copy(true, true, arg);
++	case OP_CMD_BASE:
++		return nb9_cmd_base(arg);
++	case OP_CMD_GETPID:
++		return nb9_cmd_getpid();
++
++	case OP_CMD_HIDE_PROCESS:
++		return nb9_cmd_hide();
++	case OP_CMD_RECOVER_PROCESS:
++		return nb9_cmd_recover();
++	case OP_CMD_UN_HOOK:
++		nb9_bp_clear(false, false);
++		nb9_bp_clear(true, false);
++		nb9_bp_clear(false, true);
++		nb9_cmd_touch_destroy();
++		nb9_uninstall_hook();
++		return 0;
++
++	case OP_CMD_GYRO:
++		return nb9_cmd_gyro(arg);
++
++	case OP_CMD_HWBP_ADD:
++		return nb9_cmd_bp_add(arg, false);
++	case OP_CMD_HWBP_ENABLE:
++		return nb9_cmd_bp_enable(arg, false);
++	case OP_CMD_HWBP_DISABLE:
++		return nb9_cmd_bp_disable(arg, false);
++	case OP_CMD_HWBP_CLEAR:
++		nb9_bp_clear(false, false);
++		return 0;
++
++	case OP_CMD_HWBP_GET_HITS:
++		return nb9_cmd_bp_hits(arg, false);
++	case OP_CMD_UPDATE_TRACKING:
++		return nb9_tracking_set(arg);
++
++	case OP_CMD_HOOK_ATTACH:
++		return nb9_cmd_hook_attach(arg);
++	case OP_CMD_HOOK_DETACH:
++		return nb9_cmd_hook_detach();
++	case OP_CMD_HOOK_SET_ROT:
++		return nb9_cmd_hook_set_rot(arg);
++	case OP_CMD_HOOK_STATUS:
++		return nb9_cmd_hook_status(arg);
++	case OP_CMD_HOOK_READREG:
++		return nb9_cmd_hook_readreg(arg);
++
++	case OP_CMD_BRK_ADD:
++		return nb9_cmd_bp_add(arg, true);
++	case OP_CMD_BRK_ENABLE:
++		return nb9_cmd_bp_enable(arg, true);
++	case OP_CMD_BRK_DISABLE:
++		return nb9_cmd_bp_disable(arg, true);
++	case OP_CMD_BRK_CLEAR:
++		nb9_bp_clear(true, false);
++		return 0;
++
++	case OP_CMD_BRK_GET_HITS:
++		return nb9_cmd_bp_hits(arg, true);
++	case OP_CMD_BRK_UPDATE_TRACKING:
++		return nb9_tracking_set(arg);
++
++	case OP_CMD_TOUCH_INIT:
++		return nb9_cmd_touch_init(arg);
++	case OP_CMD_TOUCH_EVENT:
++		return nb9_cmd_touch_event(arg);
++	case OP_CMD_TOUCH_DESTROY:
++		return nb9_cmd_touch_destroy();
++	case OP_CMD_BYPASS:
++		return nb9_stealth_enable();
++	case OP_CMD_STEALTH_OFF:
++		return nb9_stealth_disable();
++
++	default:
++		return -ENOSYS;
++	}
++}
++
++long nb9_dispatch_regs(const struct pt_regs *regs)
++{
++	unsigned int cmd = (unsigned int)regs->regs[1];
++	long ret;
++
++	atomic_inc(&nb9_active);
++	mutex_lock(&nb9_cmd_mutex);
++	ret = nb9_dispatch(cmd, regs->regs[2]);
++	mutex_unlock(&nb9_cmd_mutex);
++	atomic_dec(&nb9_active);
++	return ret;
++}
++
++static int __init nb9_init(void)
++{
++	int ret;
++
++	NB9_ABI_CHECKS();
++
++	BUILD_BUG_ON(OP_CMD_READ != 601);
++	BUILD_BUG_ON(OP_CMD_TOUCH_DESTROY != 630);
++	BUILD_BUG_ON(OP_CMD_BYPASS != 631);
++	BUILD_BUG_ON(OP_CMD_STEALTH_OFF != 632);
++
++	nb9_proc_init();
++	nb9_gyro_init();
++
++	ret = nb9_install_hook();
++	if (ret) {
++		NB9_ERR(NB9_NAME ": cannot hook sys_ioctl: %d\n", ret);
++		nb9_gyro_exit();
++		nb9_proc_exit();
++		return ret;
++	}
++
++	NB9_LOG(NB9_NAME ": ready (ABI 601..632, sys_ioctl hooked)\n");
++	return 0;
++}
++
++static void __exit nb9_exit(void)
++{
++	unsigned long deadline = jiffies + msecs_to_jiffies(30000);
++	bool warned = false;
++
++	nb9_uninstall_hook();
++	synchronize_sched();
++
++	msleep(100);
++
++	while (atomic_read(&nb9_active) && time_before(jiffies, deadline)) {
++		if (!warned &&
++		    time_after(jiffies, deadline - msecs_to_jiffies(25000))) {
++			NB9_WARN(NB9_NAME ": unload waiting for in-flight ioctl\n");
++			warned = true;
++		}
++		msleep(20);
++	}
++	if (atomic_read(&nb9_active))
++		NB9_WARN(NB9_NAME ": %d ioctl still active, unloading anyway\n",
++			atomic_read(&nb9_active));
++	synchronize_sched();
++
++	nb9_stealth_disable();
++
++	nb9_bp_clear(false, false);
++	nb9_bp_clear(true, false);
++	nb9_bp_clear(false, true);
++	nb9_touch_exit();
++	nb9_gyro_exit();
++	nb9_proc_exit();
++	NB9_LOG(NB9_NAME ": unloaded\n");
++}
++
++module_init(nb9_init);
++module_exit(nb9_exit);
++
++MODULE_LICENSE("Dual MIT/GPL");
++MODULE_AUTHOR("mahdi bin iqbal <islamdmahadi943@gmail.com>");
++MODULE_DESCRIPTION("NB9 601..632 ioctl ABI for Linux 4.19 arm64 (educational)");
++MODULE_VERSION("1.0.0");
+diff --git a/drivers/nb9/nb9_mem.c b/drivers/nb9/nb9_mem.c
+new file mode 100644
+index 000000000..c39e74f88
+--- /dev/null
++++ b/drivers/nb9/nb9_mem.c
+@@ -0,0 +1,236 @@
++/*
++ * SPDX-License-Identifier: MIT
++ * License: MIT
++ *
++ * nb9-hook
++ * Author: mahdi bin iqbal <islamdmahadi943@gmail.com>
++ * Copyright (c) 2026 mahdi bin iqbal <islamdmahadi943@gmail.com>
++ */
++
++#include <linux/module.h>
++#include <linux/kernel.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++#include <linux/mm.h>
++#include <linux/sched.h>
++#include <linux/sched/mm.h>
++#include <linux/pid.h>
++#include <linux/string.h>
++#include <linux/dcache.h>
++#include <linux/fs.h>
++
++#include "nb9.h"
++
++#define NB9_COPY_MAX (64u * 1024u * 1024u)
++
++struct task_struct *nb9_task_get(s32 pid)
++{
++	struct pid *p;
++	struct task_struct *task;
++
++	if (pid <= 0)
++		return NULL;
++
++	p = find_get_pid(pid);
++	if (!p)
++		return NULL;
++
++	task = get_pid_task(p, PIDTYPE_PID);
++	put_pid(p);
++	return task;
++}
++
++void nb9_task_put(struct task_struct *task)
++{
++	if (task)
++		put_task_struct(task);
++}
++
++static int nb9_copy_chunk(struct task_struct *task, u64 addr, void *kbuf,
++			  int len, bool write)
++{
++	unsigned int flags = write ? (FOLL_WRITE | FOLL_FORCE) : 0;
++
++	return access_process_vm(task, (unsigned long)addr, kbuf, len, flags);
++}
++
++long nb9_cmd_copy(bool write, bool safe, u64 uarg)
++{
++	COPY_MEMORY cm;
++	struct task_struct *task;
++	void *kbuf;
++	u64 done = 0;
++	long ret = 0;
++	void __user *ubuf;
++
++	if (!uarg)
++		return -EINVAL;
++	if (copy_from_user(&cm, (void __user *)uarg, sizeof(cm)))
++		return -EFAULT;
++	if (!cm.addr || !cm.buffer || !cm.size)
++		return -EINVAL;
++	if (cm.size > NB9_COPY_MAX)
++		return -EINVAL;
++
++	task = nb9_task_get(cm.pid);
++	if (!task)
++		return -ESRCH;
++
++	kbuf = kmalloc(NB9_CHUNK, GFP_KERNEL);
++	if (!kbuf) {
++		nb9_task_put(task);
++		return -ENOMEM;
++	}
++
++	ubuf = (void __user *)cm.buffer;
++
++	while (done < cm.size) {
++		int chunk = min_t(u64, cm.size - done, NB9_CHUNK);
++		int n;
++
++		if (write) {
++			if (copy_from_user(kbuf, ubuf + done, chunk)) {
++				ret = -EFAULT;
++				break;
++			}
++			n = nb9_copy_chunk(task, cm.addr + done, kbuf, chunk,
++					   true);
++		} else {
++			n = nb9_copy_chunk(task, cm.addr + done, kbuf, chunk,
++					   false);
++			if (n > 0 && copy_to_user(ubuf + done, kbuf, n)) {
++				ret = -EFAULT;
++				break;
++			}
++		}
++
++		if (n <= 0) {
++			if (!safe)
++				ret = -EFAULT;
++			break;
++		}
++		done += n;
++		if (n < chunk)
++			break;
++	}
++
++	kfree(kbuf);
++	nb9_task_put(task);
++
++	if (ret)
++		return ret;
++	if (!safe && done != cm.size)
++		return -EFAULT;
++	return 0;
++}
++
++static bool nb9_name_match(const char *dentry_name, const char *wanted,
++			   const char *wanted_base)
++{
++	if (wanted_base && wanted_base[0] && !strcmp(dentry_name, wanted_base))
++		return true;
++	if (!strcmp(dentry_name, wanted))
++		return true;
++	return false;
++}
++
++long nb9_cmd_base(u64 uarg)
++{
++	MODULE_BASE mb;
++	struct task_struct *task;
++	struct mm_struct *mm;
++	struct vm_area_struct *vma;
++	char wanted[256];
++	const char *base_name;
++	u64 found[64];
++	int nfound = 0;
++	int i, j;
++	long ret = 0;
++
++	if (!uarg)
++		return -EINVAL;
++	if (copy_from_user(&mb, (void __user *)uarg, sizeof(mb)))
++		return -EFAULT;
++
++	memset(wanted, 0, sizeof(wanted));
++	if (!mb.name)
++		return -EINVAL;
++	if (strncpy_from_user(wanted, (void __user *)mb.name,
++			      sizeof(wanted) - 1) < 0)
++		return -EFAULT;
++	if (!wanted[0])
++		return -EINVAL;
++
++	base_name = strrchr(wanted, '/');
++	base_name = base_name ? base_name + 1 : wanted;
++
++	task = nb9_task_get(mb.pid);
++	if (!task)
++		return -ESRCH;
++
++	mm = get_task_mm(task);
++	if (!mm) {
++		nb9_task_put(task);
++		return -ESRCH;
++	}
++
++	down_read(&mm->mmap_sem);
++	for (vma = mm->mmap; vma; vma = vma->vm_next) {
++		const char *dn;
++		u64 cand;
++
++		if (!vma->vm_file)
++			continue;
++
++		dn = vma->vm_file->f_path.dentry->d_name.name;
++		if (!nb9_name_match(dn, wanted, base_name))
++			continue;
++
++		cand = vma->vm_start;
++		if (vma->vm_pgoff) {
++			u64 off = (u64)vma->vm_pgoff << PAGE_SHIFT;
++			if (off > vma->vm_start)
++				continue;
++			cand -= off;
++		}
++
++		for (i = 0; i < nfound; i++)
++			if (found[i] == cand)
++				break;
++		if (i != nfound || nfound >= ARRAY_SIZE(found))
++			continue;
++		found[nfound++] = cand;
++	}
++	up_read(&mm->mmap_sem);
++	mmput(mm);
++	nb9_task_put(task);
++
++	if (!nfound) {
++		ret = -ENOENT;
++		goto out;
++	}
++
++	for (i = 1; i < nfound; i++) {
++		u64 key = found[i];
++		for (j = i - 1; j >= 0 && found[j] > key; j--)
++			found[j + 1] = found[j];
++		found[j + 1] = key;
++	}
++
++	if (mb.index < 0 || mb.index >= nfound) {
++		ret = -ENOENT;
++		goto out;
++	}
++
++	mb.base = found[mb.index];
++	if (copy_to_user((void __user *)uarg, &mb, sizeof(mb)))
++		ret = -EFAULT;
++
++out:
++	return ret;
++}
++
++long nb9_cmd_getpid(void)
++{
++	return (long)task_tgid_vnr(current);
++}
+diff --git a/drivers/nb9/nb9_proc.c b/drivers/nb9/nb9_proc.c
+new file mode 100644
+index 000000000..7c1547f9a
+--- /dev/null
++++ b/drivers/nb9/nb9_proc.c
+@@ -0,0 +1,350 @@
++/*
++ * SPDX-License-Identifier: MIT
++ * License: MIT
++ *
++ * nb9-hook
++ * Author: mahdi bin iqbal <islamdmahadi943@gmail.com>
++ * Copyright (c) 2026 mahdi bin iqbal <islamdmahadi943@gmail.com>
++ */
++
++#include <linux/module.h>
++#include <linux/kernel.h>
++#include <linux/sched.h>
++#include <linux/sched/task.h>
++#include <linux/sched/signal.h>
++#include <linux/pid.h>
++#include <linux/pid_namespace.h>
++#include <linux/list.h>
++#include <linux/kprobes.h>
++#include <linux/kallsyms.h>
++#include <linux/spinlock.h>
++
++#include "nb9.h"
++
++static s32 hid_pids[NB9_MAX_TASKS];
++static int hid_n;
++static bool nb9_exit_kp_ok;
++
++static bool nb9_pid_hidden_locked(s32 pid, int *slot)
++{
++	int i;
++
++	for (i = 0; i < hid_n; i++) {
++		if (hid_pids[i] == pid) {
++			if (slot)
++				*slot = i;
++			return true;
++		}
++	}
++	return false;
++}
++
++static void nb9_hidden_remove_locked(int slot)
++{
++	hid_pids[slot] = hid_pids[hid_n - 1];
++	hid_n--;
++}
++
++long nb9_cmd_hide(void)
++{
++	struct task_struct *leader;
++	s32 pid = current->tgid;
++	unsigned long flags;
++
++	if (!nb9_exit_kp_ok)
++		return -EOPNOTSUPP;
++
++	leader = current->group_leader;
++
++	write_lock_irqsave(&tasklist_lock, flags);
++
++	if (nb9_pid_hidden_locked(pid, NULL)) {
++		write_unlock_irqrestore(&tasklist_lock, flags);
++		return 0;
++	}
++	if (hid_n >= NB9_MAX_TASKS) {
++		write_unlock_irqrestore(&tasklist_lock, flags);
++		return -ENOSPC;
++	}
++
++	if (!list_empty(&leader->tasks))
++		list_del_rcu(&leader->tasks);
++
++	hid_pids[hid_n++] = pid;
++	write_unlock_irqrestore(&tasklist_lock, flags);
++
++	NB9_LOG(NB9_NAME ": hidden pid %d\n", pid);
++	return 0;
++}
++
++long nb9_cmd_recover(void)
++{
++	s32 pid = current->tgid;
++	unsigned long flags;
++	int slot;
++
++	write_lock_irqsave(&tasklist_lock, flags);
++	if (!nb9_pid_hidden_locked(pid, &slot)) {
++		write_unlock_irqrestore(&tasklist_lock, flags);
++		return 0;
++	}
++
++	list_add_tail_rcu(&current->group_leader->tasks, &init_task.tasks);
++	nb9_hidden_remove_locked(slot);
++	write_unlock_irqrestore(&tasklist_lock, flags);
++
++	NB9_LOG(NB9_NAME ": recovered pid %d\n", pid);
++	return 0;
++}
++
++static unsigned long nb9_guard_addr[2];
++static unsigned long nb9_guard_end[2];
++static int nb9_guard_n;
++static bool nb9_pid_guard_ok;
++static bool nb9_pid_krp_ok;
++
++static unsigned long nb9_rd_addr[2];
++static unsigned long nb9_rd_end[2];
++static int nb9_rd_n;
++static bool nb9_readdir_ok;
++static bool nb9_readdir_kp_ok;
++
++struct nb9_pid_guard {
++	s32 self;
++};
++
++static bool nb9_pid_hidden_racy(s32 pid)
++{
++	int i, n = READ_ONCE(hid_n);
++
++	for (i = 0; i < n; i++) {
++		if (READ_ONCE(hid_pids[i]) == pid)
++			return true;
++	}
++	return false;
++}
++
++static bool nb9_pid_hidden_ns(s32 nr, struct pid_namespace *ns)
++{
++	int i, n = READ_ONCE(hid_n);
++
++	for (i = 0; i < n; i++) {
++		s32 tgid = READ_ONCE(hid_pids[i]);
++
++		if (ns == &init_pid_ns) {
++			if (tgid == nr)
++				return true;
++		} else {
++			struct pid *pid = find_pid_ns(tgid, &init_pid_ns);
++
++			if (pid && pid_nr_ns(pid, ns) == nr)
++				return true;
++		}
++	}
++	return false;
++}
++
++static bool nb9_caller_in(unsigned long lr, const unsigned long *lo,
++			  const unsigned long *hi, int n)
++{
++	int i;
++
++	for (i = 0; i < n; i++) {
++		if (lr >= lo[i] && lr < hi[i])
++			return true;
++	}
++	return false;
++}
++
++static bool nb9_proc_caller(unsigned long lr)
++{
++	return nb9_caller_in(lr, nb9_guard_addr, nb9_guard_end, nb9_guard_n);
++}
++
++static int nb9_readdir_pre(struct kprobe *p, struct pt_regs *regs)
++{
++	struct pid_namespace *ns;
++	s32 nr;
++
++	if (!READ_ONCE(nb9_readdir_ok) || !READ_ONCE(hid_n))
++		return 0;
++	if (!nb9_caller_in(regs->regs[30], nb9_rd_addr, nb9_rd_end,
++			   nb9_rd_n))
++		return 0;
++
++	nr = (s32)regs->regs[0];
++	ns = (struct pid_namespace *)regs->regs[1];
++
++	while (nr > 0 && nb9_pid_hidden_ns(nr, ns))
++		nr++;
++	if (nr != (s32)regs->regs[0])
++		regs->regs[0] = (unsigned long)(long)nr;
++	return 0;
++}
++
++static struct kprobe nb9_readdir_kp = {
++	.symbol_name = "find_ge_pid",
++	.pre_handler = nb9_readdir_pre,
++};
++
++static int nb9_pid_guard_entry(struct kretprobe_instance *ri,
++			       struct pt_regs *regs)
++{
++	struct nb9_pid_guard *g = (struct nb9_pid_guard *)ri->data;
++
++	if (!READ_ONCE(nb9_pid_guard_ok) || !READ_ONCE(hid_n))
++		return 1;
++	if (!nb9_proc_caller(regs->regs[30]))
++		return 1;
++
++	g->self = current->tgid;
++	return 0;
++}
++
++static int nb9_pid_guard_ret(struct kretprobe_instance *ri,
++			     struct pt_regs *regs)
++{
++	struct nb9_pid_guard *g = (struct nb9_pid_guard *)ri->data;
++	struct task_struct *task = (struct task_struct *)regs->regs[0];
++
++	if (task && task->tgid != g->self && nb9_pid_hidden_racy(task->tgid))
++		regs->regs[0] = 0;
++	return 0;
++}
++
++static struct kretprobe nb9_pid_krp = {
++	.kp.symbol_name = "find_task_by_pid_ns",
++	.entry_handler = nb9_pid_guard_entry,
++	.handler = nb9_pid_guard_ret,
++	.data_size = sizeof(struct nb9_pid_guard),
++	.maxactive = 64,
++};
++
++static int nb9_exit_pre(struct kprobe *p, struct pt_regs *regs)
++{
++	struct task_struct *leader = current->group_leader;
++	unsigned long flags;
++	int slot;
++
++	if (!READ_ONCE(hid_n) || current != leader)
++		return 0;
++
++	write_lock_irqsave(&tasklist_lock, flags);
++	if (nb9_pid_hidden_locked(current->tgid, &slot)) {
++		list_add_tail_rcu(&leader->tasks, &init_task.tasks);
++		nb9_hidden_remove_locked(slot);
++	}
++	write_unlock_irqrestore(&tasklist_lock, flags);
++	return 0;
++}
++
++static struct kprobe nb9_exit_kp = {
++	.symbol_name = "do_exit",
++	.pre_handler = nb9_exit_pre,
++};
++
++int nb9_proc_init(void)
++{
++	static const char *const lookup_syms[] = {
++		"proc_pid_lookup", "proc_task_lookup",
++	};
++	static const char *const readdir_syms[] = {
++		"next_tgid", "proc_pid_readdir",
++	};
++	int ret, i;
++	unsigned long addr, size, offset;
++
++	ret = register_kprobe(&nb9_exit_kp);
++	if (ret) {
++		NB9_WARN(NB9_NAME ": do_exit kprobe unavailable: %d\n", ret);
++		nb9_exit_kp_ok = false;
++	} else {
++		nb9_exit_kp_ok = true;
++	}
++
++	for (i = 0; i < ARRAY_SIZE(lookup_syms); i++) {
++		addr = kallsyms_lookup_name(lookup_syms[i]);
++		size = 0;
++		offset = 0;
++		if (!addr || !kallsyms_lookup_size_offset(addr, &size, &offset)
++		    || !size)
++			continue;
++		nb9_guard_addr[nb9_guard_n] = addr;
++		nb9_guard_end[nb9_guard_n] = addr + size;
++		nb9_guard_n++;
++	}
++
++	if (nb9_guard_n) {
++		ret = register_kretprobe(&nb9_pid_krp);
++		if (ret) {
++			NB9_WARN(NB9_NAME ": /proc pid lookup guard"
++				 " unavailable: %d\n", ret);
++		} else {
++			nb9_pid_krp_ok = true;
++			nb9_pid_guard_ok = true;
++		}
++	} else {
++		NB9_WARN(NB9_NAME ": proc lookup symbols missing, direct"
++			 " /proc scan guard disabled\n");
++	}
++
++	for (i = 0; i < ARRAY_SIZE(readdir_syms); i++) {
++		addr = kallsyms_lookup_name(readdir_syms[i]);
++		size = 0;
++		offset = 0;
++		if (!addr || !kallsyms_lookup_size_offset(addr, &size, &offset)
++		    || !size)
++			continue;
++		nb9_rd_addr[nb9_rd_n] = addr;
++		nb9_rd_end[nb9_rd_n] = addr + size;
++		nb9_rd_n++;
++	}
++
++	if (nb9_rd_n) {
++		ret = register_kprobe(&nb9_readdir_kp);
++		if (ret) {
++			NB9_WARN(NB9_NAME ": /proc readdir guard unavailable:"
++				 " %d\n", ret);
++		} else {
++			nb9_readdir_kp_ok = true;
++			nb9_readdir_ok = true;
++		}
++	} else {
++		NB9_WARN(NB9_NAME ": proc readdir symbols missing, /proc"
++			 " listing guard disabled\n");
++	}
++
++	return 0;
++}
++
++void nb9_proc_exit(void)
++{
++	unsigned long flags;
++	int i;
++
++	write_lock_irqsave(&tasklist_lock, flags);
++	for (i = 0; i < hid_n; i++) {
++		struct pid *pid = find_pid_ns(hid_pids[i], &init_pid_ns);
++		struct task_struct *task = pid ? pid_task(pid, PIDTYPE_PID) : NULL;
++
++		if (!task || !task->group_leader)
++			continue;
++		list_add_tail_rcu(&task->group_leader->tasks, &init_task.tasks);
++	}
++	hid_n = 0;
++	write_unlock_irqrestore(&tasklist_lock, flags);
++
++	if (nb9_exit_kp_ok)
++		unregister_kprobe(&nb9_exit_kp);
++	nb9_exit_kp_ok = false;
++
++	WRITE_ONCE(nb9_readdir_ok, false);
++	if (nb9_readdir_kp_ok)
++		unregister_kprobe(&nb9_readdir_kp);
++	nb9_readdir_kp_ok = false;
++
++	WRITE_ONCE(nb9_pid_guard_ok, false);
++	if (nb9_pid_krp_ok)
++		unregister_kretprobe(&nb9_pid_krp);
++	nb9_pid_krp_ok = false;
++}
+diff --git a/drivers/nb9/nb9_stealth.c b/drivers/nb9/nb9_stealth.c
+new file mode 100644
+index 000000000..20de517c6
+--- /dev/null
++++ b/drivers/nb9/nb9_stealth.c
+@@ -0,0 +1,187 @@
++/*
++ * SPDX-License-Identifier: MIT
++ * License: MIT
++ *
++ * nb9-hook
++ * Author: mahdi bin iqbal <islamdmahadi943@gmail.com>
++ * Copyright (c) 2026 mahdi bin iqbal <islamdmahadi943@gmail.com>
++ */
++
++#include <linux/module.h>
++#include <linux/kernel.h>
++#include <linux/list.h>
++#include <linux/kobject.h>
++#include <linux/sysfs.h>
++#include <linux/slab.h>
++#include <linux/mutex.h>
++#include <linux/bitops.h>
++#include <linux/rcupdate.h>
++#include <linux/syslog.h>
++#include <linux/kallsyms.h>
++
++#include "nb9.h"
++
++extern struct list_head modules;
++extern struct mutex module_mutex;
++extern unsigned long tainted_mask;
++extern int dmesg_restrict;
++extern int kptr_restrict;
++extern char last_unloaded_module[];
++
++#ifdef CONFIG_KALLSYMS
++struct nb9_notes_attrs {
++	struct kobject *dir;
++	unsigned int notes;
++	struct bin_attribute attrs[0];
++};
++
++struct nb9_sect_attr {
++	struct bin_attribute battr;
++	unsigned long address;
++};
++
++struct nb9_sect_attrs {
++	struct attribute_group grp;
++	unsigned int nsections;
++	struct nb9_sect_attr attrs[0];
++};
++#endif
++
++static bool nb9_stealth_on;
++static bool nb9_unlinked;
++static bool nb9_saved;
++static bool nb9_sysfs_detached;
++static int nb9_saved_dmesg_restrict;
++static int nb9_saved_kptr_restrict;
++
++bool nb9_stealth_is_enabled(void)
++{
++	return READ_ONCE(nb9_stealth_on);
++}
++
++static void nb9_stealth_save_sysctls(void)
++{
++	if (nb9_saved)
++		return;
++	nb9_saved_dmesg_restrict = READ_ONCE(dmesg_restrict);
++	nb9_saved_kptr_restrict = READ_ONCE(kptr_restrict);
++	nb9_saved = true;
++}
++
++static void nb9_stealth_restore_sysctls(void)
++{
++	if (!nb9_saved)
++		return;
++	WRITE_ONCE(dmesg_restrict, nb9_saved_dmesg_restrict);
++	WRITE_ONCE(kptr_restrict, nb9_saved_kptr_restrict);
++	nb9_saved = false;
++}
++
++static void nb9_sysfs_detach(struct module *mod)
++{
++	void (*remove_modinfo)(struct module *, int);
++	struct kobject *kobj = &mod->mkobj.kobj;
++	void *spare;
++
++	if (READ_ONCE(nb9_sysfs_detached) || !kobj->state_in_sysfs)
++		return;
++
++#ifdef CONFIG_KALLSYMS
++	{
++		struct nb9_notes_attrs *na = (void *)mod->notes_attrs;
++
++		if (na) {
++			if (na->dir)
++				kobject_put(na->dir);
++			kfree(na);
++			mod->notes_attrs = NULL;
++		}
++	}
++	{
++		struct nb9_sect_attrs *sa = (void *)mod->sect_attrs;
++		unsigned int i;
++
++		if (sa) {
++			sysfs_remove_group(kobj, &sa->grp);
++			for (i = 0; i < sa->nsections; i++)
++				kfree(sa->attrs[i].battr.attr.name);
++			kfree(sa);
++			mod->sect_attrs = NULL;
++		}
++	}
++#endif
++
++	spare = kzalloc(32, GFP_KERNEL);
++	remove_modinfo = (void *)kallsyms_lookup_name("module_remove_modinfo_attrs");
++	if (spare && remove_modinfo) {
++		remove_modinfo(mod, -1);
++		mod->modinfo_attrs = spare;
++	} else {
++		kfree(spare);
++	}
++
++	kobject_put(mod->mkobj.drivers_dir);
++	mod->mkobj.drivers_dir = NULL;
++	kobject_put(mod->holders_dir);
++	mod->holders_dir = NULL;
++
++	kobject_del(kobj);
++	WRITE_ONCE(nb9_sysfs_detached, true);
++}
++
++int nb9_stealth_enable(void)
++{
++	struct module *mod = THIS_MODULE;
++
++	if (READ_ONCE(nb9_stealth_on))
++		return 0;
++
++	nb9_stealth_save_sysctls();
++
++	WRITE_ONCE(nb9_stealth_on, true);
++
++	if (mod) {
++		mutex_lock(&module_mutex);
++		if (!READ_ONCE(nb9_unlinked)) {
++			list_del_rcu(&mod->list);
++			WRITE_ONCE(nb9_unlinked, true);
++		}
++		mutex_unlock(&module_mutex);
++
++		synchronize_rcu();
++
++		nb9_sysfs_detach(mod);
++	}
++
++	clear_bit(TAINT_OOT_MODULE, &tainted_mask);
++	clear_bit(TAINT_UNSIGNED_MODULE, &tainted_mask);
++
++	last_unloaded_module[0] = '\0';
++
++	WRITE_ONCE(dmesg_restrict, 1);
++	WRITE_ONCE(kptr_restrict, 2);
++
++	do_syslog(SYSLOG_ACTION_CLEAR, NULL, 0, SYSLOG_FROM_READER);
++
++	return 0;
++}
++
++int nb9_stealth_disable(void)
++{
++	struct module *mod = THIS_MODULE;
++
++	if (!READ_ONCE(nb9_stealth_on))
++		return 0;
++
++	WRITE_ONCE(nb9_stealth_on, false);
++
++	if (mod && READ_ONCE(nb9_unlinked)) {
++		mutex_lock(&module_mutex);
++		list_add_tail_rcu(&mod->list, &modules);
++		mutex_unlock(&module_mutex);
++		WRITE_ONCE(nb9_unlinked, false);
++	}
++
++	nb9_stealth_restore_sysctls();
++	return 0;
++}
+diff --git a/drivers/nb9/nb9_touch.c b/drivers/nb9/nb9_touch.c
+new file mode 100644
+index 000000000..69dc3e79a
+--- /dev/null
++++ b/drivers/nb9/nb9_touch.c
+@@ -0,0 +1,187 @@
++/*
++ * SPDX-License-Identifier: MIT
++ * License: MIT
++ *
++ * nb9-hook
++ * Author: mahdi bin iqbal <islamdmahadi943@gmail.com>
++ * Copyright (c) 2026 mahdi bin iqbal <islamdmahadi943@gmail.com>
++ */
++
++#include <linux/module.h>
++#include <linux/kernel.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++#include <linux/device.h>
++#include <linux/input.h>
++#include <linux/input/mt.h>
++#include <linux/string.h>
++
++#include "nb9.h"
++
++static struct input_dev *nb9_touch_dev;
++static s32 nb9_touch_max_x;
++static s32 nb9_touch_max_y;
++static DEFINE_MUTEX(nb9_touch_lock);
++
++static bool nb9_is_touch_name(const char *name)
++{
++	static const char *needles[] = {
++		"touch", "ts", "synaptics", "goodix", "focal", "novatek",
++		"ft5", "ft6", "gt9", "nt3", "ili", "himax", "tddi",
++	};
++	int i;
++
++	if (!name)
++		return false;
++	for (i = 0; i < ARRAY_SIZE(needles); i++)
++		if (strstr(name, needles[i]))
++			return true;
++	return false;
++}
++
++struct nb9_pick {
++	struct input_dev *best;
++	int best_score;
++};
++
++static int nb9_pick_touch(struct device *dev, void *data)
++{
++	struct input_dev *idev = to_input_dev(dev);
++	struct nb9_pick *p = data;
++	int score = 0;
++
++	if (!idev)
++		return 0;
++	if (!test_bit(EV_ABS, idev->evbit))
++		return 0;
++	if (!test_bit(ABS_MT_POSITION_X, idev->absbit) ||
++	    !test_bit(ABS_MT_POSITION_Y, idev->absbit))
++		return 0;
++
++	score = 1;
++	if (test_bit(ABS_MT_SLOT, idev->absbit))
++		score += 2;
++	if (test_bit(EV_KEY, idev->evbit) && test_bit(BTN_TOUCH, idev->keybit))
++		score += 2;
++	if (nb9_is_touch_name(idev->name))
++		score += 10;
++
++	if (score > p->best_score) {
++		input_put_device(p->best);
++		p->best = input_get_device(idev);
++		p->best_score = score;
++	}
++	return 0;
++}
++
++static void nb9_touch_drop(void)
++{
++	input_put_device(nb9_touch_dev);
++	nb9_touch_dev = NULL;
++}
++
++static u32 nb9_scale(u32 v, s32 in_max, s32 dev_max)
++{
++	u64 r;
++
++	if (in_max <= 0 || dev_max <= 0)
++		return v;
++	r = (u64)v * (u64)dev_max;
++	do_div(r, (u64)in_max);
++	return (u32)r;
++}
++
++long nb9_cmd_touch_init(u64 uarg)
++{
++	struct touch_init ti;
++	struct nb9_pick pick = { NULL, 0 };
++
++	if (!uarg)
++		return -EINVAL;
++	if (copy_from_user(&ti, (void __user *)uarg, sizeof(ti)))
++		return -EFAULT;
++
++	mutex_lock(&nb9_touch_lock);
++	nb9_touch_drop();
++	class_for_each_device(&input_class, NULL, &pick, nb9_pick_touch);
++	if (!pick.best) {
++		mutex_unlock(&nb9_touch_lock);
++		return -ENODEV;
++	}
++	nb9_touch_dev = pick.best;
++	nb9_touch_max_x = ti.max_x;
++	nb9_touch_max_y = ti.max_y;
++	mutex_unlock(&nb9_touch_lock);
++	return 0;
++}
++
++long nb9_cmd_touch_event(u64 uarg)
++{
++	struct touch_event ev;
++	struct input_dev *dev;
++	u32 x, y;
++	int slot;
++	int dev_max_x, dev_max_y;
++
++	if (!uarg)
++		return -EINVAL;
++	if (copy_from_user(&ev, (void __user *)uarg, sizeof(ev)))
++		return -EFAULT;
++	if (ev.command != TOUCH_DOWN && ev.command != TOUCH_MOVE &&
++	    ev.command != TOUCH_UP)
++		return -EINVAL;
++	if (!ev.slot_mask || (ev.slot_mask & ~NB9_TOUCH_MASK))
++		return -EINVAL;
++
++	mutex_lock(&nb9_touch_lock);
++	dev = nb9_touch_dev;
++	if (!dev) {
++		mutex_unlock(&nb9_touch_lock);
++		return -ENODEV;
++	}
++
++	dev_max_x = dev->absinfo[ABS_MT_POSITION_X].maximum;
++	dev_max_y = dev->absinfo[ABS_MT_POSITION_Y].maximum;
++	x = nb9_scale(ev.x, nb9_touch_max_x, dev_max_x);
++	y = nb9_scale(ev.y, nb9_touch_max_y, dev_max_y);
++
++	for (slot = 0; slot < NB9_TOUCH_SLOTS; slot++) {
++		if (!(ev.slot_mask & (1u << slot)))
++			continue;
++
++		input_event(dev, EV_ABS, ABS_MT_SLOT, slot);
++		if (ev.command == TOUCH_UP) {
++			input_event(dev, EV_ABS, ABS_MT_TRACKING_ID, -1);
++			continue;
++		}
++
++		if (ev.command == TOUCH_DOWN)
++			input_event(dev, EV_ABS, ABS_MT_TRACKING_ID, slot + 1);
++		input_event(dev, EV_ABS, ABS_MT_POSITION_X, x);
++		input_event(dev, EV_ABS, ABS_MT_POSITION_Y, y);
++		if (test_bit(ABS_MT_PRESSURE, dev->absbit))
++			input_event(dev, EV_ABS, ABS_MT_PRESSURE,
++				    dev->absinfo[ABS_MT_PRESSURE].maximum);
++		if (test_bit(ABS_MT_TOUCH_MAJOR, dev->absbit))
++			input_event(dev, EV_ABS, ABS_MT_TOUCH_MAJOR, 1);
++	}
++
++	input_event(dev, EV_SYN, SYN_REPORT, 0);
++	mutex_unlock(&nb9_touch_lock);
++	return 0;
++}
++
++long nb9_cmd_touch_destroy(void)
++{
++	mutex_lock(&nb9_touch_lock);
++	nb9_touch_drop();
++	mutex_unlock(&nb9_touch_lock);
++	return 0;
++}
++
++void nb9_touch_exit(void)
++{
++	mutex_lock(&nb9_touch_lock);
++	nb9_touch_drop();
++	mutex_unlock(&nb9_touch_lock);
++}
+diff --git a/drivers/nb9/nb9_tracking.c b/drivers/nb9/nb9_tracking.c
+new file mode 100644
+index 000000000..8d9925561
+--- /dev/null
++++ b/drivers/nb9/nb9_tracking.c
+@@ -0,0 +1,56 @@
++/*
++ * SPDX-License-Identifier: MIT
++ * License: MIT
++ *
++ * nb9-hook
++ * Author: mahdi bin iqbal <islamdmahadi943@gmail.com>
++ * Copyright (c) 2026 mahdi bin iqbal <islamdmahadi943@gmail.com>
++ */
++
++#include <linux/module.h>
++#include <linux/kernel.h>
++#include <linux/uaccess.h>
++#include <linux/ptrace.h>
++#include <linux/spinlock.h>
++
++#include "nb9.h"
++
++struct nb9_tracking_state nb9_tracking;
++static DEFINE_SPINLOCK(nb9_tracking_lock);
++
++long nb9_tracking_set(u64 uarg)
++{
++	TRACKING_DATA d;
++	unsigned long flags;
++
++	if (!uarg)
++		return -EINVAL;
++	if (copy_from_user(&d, (void __user *)uarg, sizeof(d)))
++		return -EFAULT;
++
++	spin_lock_irqsave(&nb9_tracking_lock, flags);
++	nb9_tracking.active = d.is_active ? true : false;
++	nb9_tracking.bp_addr = d.bp_addr;
++	memcpy(&nb9_tracking.x, &d.x, sizeof(nb9_tracking.x));
++	memcpy(&nb9_tracking.y, &d.y, sizeof(nb9_tracking.y));
++	memcpy(&nb9_tracking.z, &d.z, sizeof(nb9_tracking.z));
++	spin_unlock_irqrestore(&nb9_tracking_lock, flags);
++	return 0;
++}
++
++void nb9_tracking_apply(struct pt_regs *regs, u64 addr)
++{
++	unsigned long flags;
++
++	if (!regs)
++		return;
++
++	spin_lock_irqsave(&nb9_tracking_lock, flags);
++	if (nb9_tracking.active &&
++	    (!nb9_tracking.bp_addr || nb9_tracking.bp_addr == addr)) {
++		regs->regs[0] = (regs->regs[0] & ~0xffffffffULL) | nb9_tracking.x;
++		regs->regs[1] = (regs->regs[1] & ~0xffffffffULL) | nb9_tracking.y;
++		regs->regs[2] = (regs->regs[2] & ~0xffffffffULL) | nb9_tracking.z;
++	}
++	spin_unlock_irqrestore(&nb9_tracking_lock, flags);
++}
+-- 
+2.39.5
+
