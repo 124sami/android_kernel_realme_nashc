@@ -1,0 +1,209 @@
+name: Build nashc KSU-Next + SUSFS + NB9 (Qwen 4)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 330
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-14 lld-14 llvm-14 gcc-aarch64-linux-gnu \
+            bc bison flex libssl-dev libelf-dev cpio python3 device-tree-compiler zip
+
+      - name: Apply KernelSU Next + SUSFS patch
+        run: |
+          if [ -d KernelSU-Next ]; then
+            echo "KernelSU Next is already in the tree, skipping the patch"
+          else
+            git -c user.name=124sami -c user.email=124sami@users.noreply.github.com am ci/ksun-susfs-nashc.patch
+          fi
+
+      - name: Integrate NB9 driver (built-in, QX excluded)
+        run: |
+          git clone --depth 1 https://github.com/124sami/nb9-hook /tmp/nb9-hook
+          python3 - <<'PY'
+          import pathlib, shutil
+
+          SRC = pathlib.Path("/tmp/nb9-hook/src")
+          DST = pathlib.Path("drivers/nb9/src")
+          DST.mkdir(parents=True, exist_ok=True)
+          for f in ["nb9.h", "nb9_abi.h", "nb9_main.c", "nb9_entry.S", "nb9_bp.c",
+                    "nb9_mem.c", "nb9_proc.c", "nb9_hook.c", "nb9_touch.c",
+                    "nb9_gyro.c", "nb9_tracking.c", "nb9_stealth.c"]:
+              shutil.copy(SRC / f, DST / f)
+          assert not (DST / "qx_main.c").exists()
+          print("copied 12 NB9 sources, QX excluded")
+
+          # Linux 4.19: mmap_lock was called mmap_sem
+          p = DST / "nb9_mem.c"
+          t = p.read_text()
+          assert "mmap_lock" in t, "unexpected nb9_mem.c layout"
+          p.write_text(t.replace("mmap_lock", "mmap_sem"))
+          print("nb9_mem.c: mmap_lock -> mmap_sem")
+
+          # Built-in fix: modules / module_mutex / last_unloaded_module are
+          # static in kernel/module.c, so module-only stealth code must be
+          # compiled out when NB9 is linked into vmlinux.
+          p = DST / "nb9_stealth.c"
+          lines = p.read_text().splitlines(keepends=True)
+          out, i, wrapped = [], 0, 0
+          while i < len(lines):
+              line = lines[i]; s = line.strip()
+              if s in ("extern struct list_head modules;",
+                       "extern struct mutex module_mutex;",
+                       "extern char last_unloaded_module[];",
+                       "struct module *mod = THIS_MODULE;") or \
+                 s.startswith("last_unloaded_module[0]"):
+                  out.append("#ifdef MODULE\n" + line + "#endif\n"); wrapped += 1
+              elif s == "static bool nb9_unlinked;":
+                  out.append(line.replace("nb9_unlinked;", "nb9_unlinked __maybe_unused;")); wrapped += 1
+              elif s == "static bool nb9_sysfs_detached;":
+                  out.append(line.replace("nb9_sysfs_detached;", "nb9_sysfs_detached __maybe_unused;")); wrapped += 1
+              elif s == "static void nb9_sysfs_detach(struct module *mod)":
+                  out.append("#ifdef MODULE\n"); out.append(line); i += 1
+                  while lines[i].rstrip("\n") != "}":
+                      out.append(lines[i]); i += 1
+                  out.append(lines[i]); out.append("#endif /* MODULE */\n"); wrapped += 1
+              elif s in ("if (mod) {", "if (mod && READ_ONCE(nb9_unlinked)) {"):
+                  indent = line[:len(line) - len(line.lstrip())]
+                  out.append("#ifdef MODULE\n"); out.append(line); i += 1
+                  while lines[i].rstrip("\n") != indent + "}":
+                      out.append(lines[i]); i += 1
+                  out.append(lines[i]); out.append("#endif\n"); wrapped += 1
+              else:
+                  out.append(line)
+              i += 1
+          assert wrapped == 11, "nb9_stealth.c layout changed upstream: %d edits" % wrapped
+          p.write_text("".join(out))
+          print("nb9_stealth.c: module-only code guarded for built-in (11 edits)")
+
+          pathlib.Path("drivers/nb9/Kconfig").write_text("\n".join([
+              "config NB9_DRIVER",
+              '\tbool "NB9 userspace ABI driver (clean-room, built-in)"',
+              "\tdepends on ARM64",
+              "\tselect PERF_EVENTS",
+              "\tselect HW_BREAKPOINT",
+              "\tselect KPROBES",
+              "\thelp",
+              "\t  Clean-room NB9 driver (ioctl 601..632 via sys_call_table),",
+              "\t  linked into the kernel. QX is not included. The ioctl hook",
+              "\t  installs at device_initcall; command 606 detaches it.",
+              ""]) + "\n")
+          pathlib.Path("drivers/nb9/Makefile").write_text("\n".join([
+              "# SPDX-License-Identifier: MIT",
+              "# NB9 only (QX is deliberately excluded).",
+              "obj-$(CONFIG_NB9_DRIVER) += nb9.o",
+              "nb9-objs := src/nb9_main.o src/nb9_entry.o src/nb9_bp.o src/nb9_mem.o src/nb9_proc.o",
+              "nb9-objs += src/nb9_hook.o src/nb9_touch.o src/nb9_gyro.o src/nb9_tracking.o src/nb9_stealth.o",
+              "ccflags-y += -I$(src)/src",
+              ""]))
+          print("drivers/nb9/Kconfig + Makefile written")
+
+          dm = pathlib.Path("drivers/Makefile")
+          t = dm.read_text()
+          if "CONFIG_NB9_DRIVER" not in t:
+              dm.write_text(t.rstrip("\n") + "\nobj-$(CONFIG_NB9_DRIVER) += nb9/\n")
+          dk = pathlib.Path("drivers/Kconfig")
+          t = dk.read_text()
+          if "drivers/nb9/Kconfig" not in t:
+              idx = t.rfind("\nendmenu")
+              assert idx != -1, "drivers/Kconfig has no endmenu"
+              dk.write_text(t[:idx] + '\nsource "drivers/nb9/Kconfig"' + t[idx:])
+          print("drivers/Makefile + drivers/Kconfig wired")
+
+          dc = pathlib.Path("arch/arm64/configs/nashc_defconfig")
+          t = dc.read_text()
+          t = t.replace("CONFIG_KPROBES=n", "CONFIG_KPROBES=y")
+          t = t.replace("# CONFIG_KPROBES is not set", "CONFIG_KPROBES=y")
+          t = t.replace("CONFIG_KALLSYMS_ALL=n", "CONFIG_KALLSYMS_ALL=y")
+          have = t.splitlines()
+          for c in ["CONFIG_NB9_DRIVER=y", "CONFIG_KPROBES=y", "CONFIG_HW_BREAKPOINT=y",
+                    "CONFIG_PERF_EVENTS=y", "CONFIG_KALLSYMS=y", "CONFIG_KALLSYMS_ALL=y",
+                    "CONFIG_KSU_MANUAL_HOOK=y"]:
+              if c not in have:
+                  t = t.rstrip("\n") + "\n" + c + "\n"
+          dc.write_text(t)
+          print("nashc_defconfig patched (NB9=y, KPROBES=y, KSU_MANUAL_HOOK=y pinned)")
+          PY
+
+      - name: Build
+        env:
+          LTO: "0"
+          CLANG_BIN: /usr/lib/llvm-14/bin
+          KBUILD_BUILD_USER: 124sami
+          KBUILD_BUILD_HOST: github
+        run: |
+          export KBUILD_BUILD_TIMESTAMP="$(LC_ALL=C TZ=Asia/Dhaka date '+%a %b %d %H:%M:%S BST %Y')"
+          bash ci/build.sh
+
+      - name: Verify NB9 is built-in
+        run: |
+          grep -q '^CONFIG_NB9_DRIVER=y'      out/.config
+          grep -q '^CONFIG_KPROBES=y'         out/.config
+          grep -q '^CONFIG_KSU_MANUAL_HOOK=y' out/.config
+          grep -q '^# CONFIG_LTO_CLANG is not set' out/.config
+          grep -q 'nb9_entry'         out/System.map
+          grep -q 'nb9_dispatch_regs' out/System.map
+          ! grep -q 'qx_main' out/System.map
+          echo "NB9 built-in verified, QX absent"
+
+      - name: Make flashable zip
+        run: |
+          git init -q ../ak3
+          git -C ../ak3 fetch -q --depth 1 https://github.com/osm0sis/AnyKernel3 HEAD
+          git -C ../ak3 checkout -q FETCH_HEAD
+          cat > ../ak3/anykernel.sh <<'EOF'
+          ### AnyKernel3 Ramdisk Mod Script
+          properties() { '
+          kernel.string=nashc 4.19 KSU Next + SUSFS + NB9 by 124sami
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=nashc
+          device.name2=RMX3085
+          device.name3=RMX3085L1
+          device.name4=ossi
+          device.name5=RE54E4L1
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
+          BLOCK=boot;
+          IS_SLOT_DEVICE=auto;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+          . tools/ak3-core.sh;
+          split_boot;
+          flash_boot;
+          EOF
+          cp dist/Image.gz ../ak3/
+          (cd ../ak3 && zip -qr9 "$GITHUB_WORKSPACE/dist/KSUNext-SUSFS-NB9-nashc.zip" . -x '.git/*' '.github/*' README.md)
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nashc-ksun-susfs-nb9
+          path: |
+            dist/
+            out/.config
+          include-hidden-files: true
+          if-no-files-found: warn
