@@ -61,8 +61,8 @@ jobs:
           p.write_text(t)
           print("nb9_mem.c: mmap_sem + sched/mm.h include")
 
-          # Built-in fix: modules / module_mutex / last_unloaded_module are static in
-          # kernel/module.c, so module-only stealth code must be compiled out.
+          # Built-in fix: modules / module_mutex / last_unloaded_module / tainted_mask
+          # are static in this kernel, so all module-only stealth code is compiled out.
           p = DST / "nb9_stealth.c"
           lines = p.read_text().splitlines(keepends=True)
           out, i, wrapped = [], 0, 0
@@ -71,8 +71,10 @@ jobs:
               if s in ("extern struct list_head modules;",
                        "extern struct mutex module_mutex;",
                        "extern char last_unloaded_module[];",
+                       "extern unsigned long tainted_mask;",
                        "struct module *mod = THIS_MODULE;") or \
-                 s.startswith("last_unloaded_module[0]"):
+                 s.startswith("last_unloaded_module[0]") or \
+                 s.startswith("clear_bit(TAINT_"):
                   out.append("#ifdef MODULE\n" + line + "#endif\n"); wrapped += 1
               elif s == "static bool nb9_unlinked;":
                   out.append(line.replace("nb9_unlinked;", "nb9_unlinked __maybe_unused;")); wrapped += 1
@@ -92,9 +94,9 @@ jobs:
               else:
                   out.append(line)
               i += 1
-          assert wrapped == 11, "nb9_stealth.c layout changed upstream: %d edits" % wrapped
+          assert wrapped == 14, "nb9_stealth.c layout changed upstream: %d edits" % wrapped
           p.write_text("".join(out))
-          print("nb9_stealth.c: module-only code guarded for built-in (11 edits)")
+          print("nb9_stealth.c: module-only code guarded for built-in (14 edits)")
 
           pathlib.Path("drivers/nb9/Kconfig").write_text("\n".join([
               "config NB9_DRIVER",
