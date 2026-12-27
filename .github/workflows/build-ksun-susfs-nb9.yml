@@ -1,0 +1,116 @@
+name: Build nashc KernelSU Next + SUSFS + NB9 (Kimi)
+
+on:
+  workflow_dispatch:
+    inputs:
+      lto:
+        description: "Build with CONFIG_LTO_CLANG (untested with KernelSU; needs more RAM)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 330
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-14 lld-14 llvm-14 gcc-aarch64-linux-gnu \
+            bc bison flex libssl-dev libelf-dev cpio python3 device-tree-compiler zip
+
+      - name: Apply KernelSU Next + SUSFS patch
+        run: |
+          if [ -d KernelSU-Next ]; then
+            echo "KernelSU Next is already in the tree, skipping the patch"
+          else
+            git -c user.name=124sami -c user.email=124sami@users.noreply.github.com am ci/ksun-susfs-nashc.patch
+          fi
+
+      - name: Apply NB9 driver patch
+        run: |
+          if [ -d drivers/nb9 ]; then
+            echo "NB9 driver is already in the tree, skipping the patch"
+          else
+            git -c user.name=124sami -c user.email=124sami@users.noreply.github.com am ci/nb9-nashc.patch
+          fi
+
+      - name: Put user@host into the uname version string
+        run: |
+          sed -i 's/^UTS_VERSION="\$UTS_VERSION \$CONFIG_FLAGS \$TIMESTAMP"$/UTS_VERSION="$UTS_VERSION $CONFIG_FLAGS ${LINUX_COMPILE_BY}@${LINUX_COMPILE_HOST} $TIMESTAMP"/' scripts/mkcompile_h
+          grep -q '{LINUX_COMPILE_BY}@' scripts/mkcompile_h
+          git -c user.name=124sami -c user.email=124sami@users.noreply.github.com commit -qm "Show build user@host in uname" scripts/mkcompile_h
+
+      - name: Build
+        env:
+          LTO: ${{ inputs.lto && '1' || '0' }}
+          CLANG_BIN: /usr/lib/llvm-14/bin
+          KBUILD_BUILD_USER: 124sami
+          KBUILD_BUILD_HOST: github
+        run: |
+          export KBUILD_BUILD_TIMESTAMP="$(LC_ALL=C TZ=Asia/Dhaka date '+%a %b %d %H:%M:%S BST %Y')"
+          bash ci/build.sh
+
+      - name: Make flashable zip
+        run: |
+          git init -q ../ak3
+          git -C ../ak3 fetch -q --depth 1 https://github.com/osm0sis/AnyKernel3 HEAD
+          git -C ../ak3 checkout -q FETCH_HEAD
+          cat > ../ak3/anykernel.sh <<'EOF'
+          ### AnyKernel3 Ramdisk Mod Script
+          ## osm0sis @ xda-developers
+
+          properties() { '
+          kernel.string=nashc 4.19 KernelSU Next + SUSFS + NB9 by 124sami
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=nashc
+          device.name2=RMX3085
+          device.name3=RMX3085L1
+          device.name4=ossi
+          device.name5=RE54E4L1
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
+
+          BLOCK=boot;
+          IS_SLOT_DEVICE=auto;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          # swap only the kernel; ramdisk and dtb stay as they are
+          split_boot;
+          flash_boot;
+          EOF
+          cp dist/Image.gz ../ak3/
+          (cd ../ak3 && zip -qr9 "$GITHUB_WORKSPACE/dist/KSUNext-SUSFS-NB9-nashc.zip" . -x '.git/*' '.github/*' README.md)
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nashc-ksun-susfs-nb9
+          path: |
+            dist/
+            out/.config
+          include-hidden-files: true
+          if-no-files-found: warn
+          
