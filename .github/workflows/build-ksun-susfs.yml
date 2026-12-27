@@ -39,12 +39,6 @@ jobs:
             git -c user.name=124sami -c user.email=124sami@users.noreply.github.com am ci/ksun-susfs-nashc.patch
           fi
 
-      - name: Put user@host into the uname version string
-        run: |
-          sed -i 's/^UTS_VERSION="\$UTS_VERSION \$CONFIG_FLAGS \$TIMESTAMP"$/UTS_VERSION="$UTS_VERSION $CONFIG_FLAGS ${LINUX_COMPILE_BY}@${LINUX_COMPILE_HOST} $TIMESTAMP"/' scripts/mkcompile_h
-          grep -q '{LINUX_COMPILE_BY}@' scripts/mkcompile_h
-          git -c user.name=124sami -c user.email=124sami@users.noreply.github.com commit -qm "Show build user@host in uname" scripts/mkcompile_h
-
       - name: Build
         env:
           LTO: ${{ inputs.lto && '1' || '0' }}
