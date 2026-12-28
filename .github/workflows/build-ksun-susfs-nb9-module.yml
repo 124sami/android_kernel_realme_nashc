@@ -33,6 +33,12 @@ jobs:
             git -c user.name=124sami -c user.email=124sami@users.noreply.github.com am ci/ksun-susfs-nashc.patch
           fi
 
+      - name: Export symbols missing from this vendor tree (needed by nb9.ko)
+        run: |
+          add() { grep -q "EXPORT_SYMBOL.*($2);" "$1" || printf '\nEXPORT_SYMBOL_GPL(%s);\n' "$2" >> "$1"; }
+          add kernel/kallsyms.c kallsyms_lookup_name
+          add mm/init-mm.c      init_mm
+
       - name: Config pins (KPROBES stays OFF, KSU manual, PERF_EVENTS on)
         run: |
           DC=arch/arm64/configs/nashc_defconfig
@@ -64,13 +70,11 @@ jobs:
               assert c == n, "%s: expected %d of %r, got %d" % (name, n, old[:50], c)
               p.write_text(t.replace(old, new))
 
-          # 4.19 mm API
           edit("nb9_mem.c", "mmap_lock", "mmap_sem", 2)
           edit("nb9_mem.c", "#include <linux/sched.h>", "#include <linux/sched.h>\n#include <linux/sched/mm.h>")
           edit("nb9.h", "bool nb9_stealth_is_enabled(void);",
                "void nb9_stealth_resolve(void);\nvoid nb9_proc_resolve(void);\nbool nb9_stealth_is_enabled(void);")
 
-          # main: kallsyms-resolved syscall table + safe alias write
           edit("nb9_main.c", '#include "nb9.h"',
                '#include "nb9.h"\n#include <linux/kallsyms.h>\n#include <linux/vmalloc.h>\n#include <asm/memory.h>')
           edit("nb9_main.c", "extern const syscall_fn_t sys_call_table[];", "static syscall_fn_t *nb9_sct;")
@@ -121,7 +125,6 @@ jobs:
                '\tif (!nb9_sct) {\n\t\tpr_err("nb9: sys_call_table not found\\n");\n\t\treturn -ENOENT;\n\t}\n'
                '\tnb9_stealth_resolve();\n\tnb9_proc_resolve();\n\n\tnb9_proc_init();')
 
-          # stealth: resolve unexported/static symbols at runtime, NULL-guarded
           edit("nb9_stealth.c",
                "extern struct list_head modules;\nextern struct mutex module_mutex;\nextern unsigned long tainted_mask;\nextern int dmesg_restrict;\nextern int kptr_restrict;\nextern char last_unloaded_module[];",
                "extern struct mutex module_mutex;\n\n"
@@ -158,7 +161,6 @@ jobs:
           edit("nb9_stealth.c", "list_add_tail_rcu(&mod->list, &modules);",
                "if (nb9_p_modules) list_add_tail_rcu(&mod->list, nb9_p_modules);")
 
-          # proc: tasklist_lock + kallsyms_lookup_size_offset are NOT exported
           edit("nb9_proc.c", '#include "nb9.h"',
                '#include "nb9.h"\n\nstatic rwlock_t *nb9_p_tasklist;\n'
                'static int (*nb9_p_sizeoff)(unsigned long, unsigned long *, unsigned long *);\n\n'
@@ -173,7 +175,6 @@ jobs:
           edit("nb9_proc.c", "long nb9_cmd_recover(void)\n{\n",
                "long nb9_cmd_recover(void)\n{\n\tif (!nb9_p_tasklist)\n\t\treturn -EOPNOTSUPP;\n")
 
-          # breakpoints: stub returns NULL when HW_BREAKPOINT off -> degrade, don't crash
           edit("nb9_bp.c", "if (IS_ERR(ev))\n\t\treturn PTR_ERR(ev);",
                "if (IS_ERR(ev))\n\t\treturn PTR_ERR(ev);\n\tif (!ev)\n\t\treturn -EOPNOTSUPP;")
 
@@ -190,7 +191,7 @@ jobs:
           export PATH="/usr/lib/llvm-14/bin:$PATH"
           make -C out M="$GITHUB_WORKSPACE/nb9-module" ARCH=arm64 LLVM=1 LLVM_IAS=1 modules
 
-      - name: Verify kernel + module
+      - name: Verify kernel + module (no undefined symbols)
         run: |
           grep -q '^CONFIG_KSU_MANUAL_HOOK=y'    out/.config
           grep -q '^# CONFIG_KPROBES is not set' out/.config
@@ -198,13 +199,16 @@ jobs:
           grep -q '^CONFIG_KALLSYMS_ALL=y'       out/.config
           grep -q '^CONFIG_PERF_EVENTS=y'        out/.config
           grep -q '^# CONFIG_LTO_CLANG is not set' out/.config
-          grep -q 'ksu_'    out/System.map
-          grep -q 'susfs'   out/System.map
+          grep -q 'ksu_'  out/System.map
+          grep -q 'susfs' out/System.map
           REL="$(cat out/include/config/kernel.release)"
           VM="$(modinfo -F vermagic nb9-module/nb9.ko)"
           echo "kernel: $REL"; echo "module: $VM"
           case "$VM" in "$REL"*) echo "vermagic OK";; *) exit 1;; esac
-          ! grep -q 'qx_main' out/System.map
+          # fail if any symbol the module needs is still unexported
+          if make -C out M="$GITHUB_WORKSPACE/nb9-module" ARCH=arm64 LLVM=1 LLVM_IAS=1 modules 2>&1 | grep -q 'undefined!'; then
+            echo "ERROR: unresolved symbols remain"; exit 1
+          fi
 
       - name: Package
         run: |
