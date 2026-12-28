@@ -1,0 +1,268 @@
+name: nashc KSU-Next + SUSFS + NB9 module (safe)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 330
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          ref: 4bcc57d9fb0c8911fc55ba478f8f52bdf174bc29
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-14 lld-14 llvm-14 gcc-aarch64-linux-gnu \
+            bc bison flex libssl-dev libelf-dev cpio python3 device-tree-compiler zip kmod
+
+      - name: Apply KernelSU Next + SUSFS patch (same as your working build)
+        run: |
+          if [ ! -d KernelSU-Next ]; then
+            git -c user.name=124sami -c user.email=124sami@users.noreply.github.com am ci/ksun-susfs-nashc.patch
+          fi
+
+      - name: Config pins (KPROBES stays OFF, KSU manual, PERF_EVENTS on)
+        run: |
+          DC=arch/arm64/configs/nashc_defconfig
+          sed -i 's/^CONFIG_KPROBES=y$/# CONFIG_KPROBES is not set/' "$DC"
+          grep -q '^CONFIG_KSU_MANUAL_HOOK=y$' "$DC" || echo 'CONFIG_KSU_MANUAL_HOOK=y' >> "$DC"
+          grep -q '^CONFIG_PERF_EVENTS=y$'     "$DC" || echo 'CONFIG_PERF_EVENTS=y'     >> "$DC"
+
+      - name: Build kernel (your proven pipeline)
+        env:
+          LTO: "0"
+          CLANG_BIN: /usr/lib/llvm-14/bin
+          KBUILD_BUILD_USER: 124sami
+          KBUILD_BUILD_HOST: github
+        run: |
+          export KBUILD_BUILD_TIMESTAMP="$(LC_ALL=C TZ=Asia/Dhaka date '+%a %b %d %H:%M:%S BST %Y')"
+          bash ci/build.sh
+
+      - name: Adapt NB9 sources (self-resolving + safe hook write, QX excluded)
+        run: |
+          git clone --depth 1 https://github.com/124sami/nb9-hook /tmp/nb9-hook
+          python3 - <<'PY'
+          import pathlib, shutil
+          SRC = pathlib.Path("/tmp/nb9-hook/src"); DST = pathlib.Path("nb9-module"); DST.mkdir(exist_ok=True)
+          for f in ["nb9.h","nb9_abi.h","nb9_main.c","nb9_entry.S","nb9_bp.c","nb9_mem.c",
+                    "nb9_proc.c","nb9_hook.c","nb9_touch.c","nb9_gyro.c","nb9_tracking.c","nb9_stealth.c"]:
+              shutil.copy(SRC/f, DST/f)
+          def edit(name, old, new, n=1):
+              p = DST/name; t = p.read_text(); c = t.count(old)
+              assert c == n, "%s: expected %d of %r, got %d" % (name, n, old[:50], c)
+              p.write_text(t.replace(old, new))
+
+          # 4.19 mm API
+          edit("nb9_mem.c", "mmap_lock", "mmap_sem", 2)
+          edit("nb9_mem.c", "#include <linux/sched.h>", "#include <linux/sched.h>\n#include <linux/sched/mm.h>")
+          edit("nb9.h", "bool nb9_stealth_is_enabled(void);",
+               "void nb9_stealth_resolve(void);\nvoid nb9_proc_resolve(void);\nbool nb9_stealth_is_enabled(void);")
+
+          # main: kallsyms-resolved syscall table + safe alias write
+          edit("nb9_main.c", '#include "nb9.h"',
+               '#include "nb9.h"\n#include <linux/kallsyms.h>\n#include <linux/vmalloc.h>\n#include <asm/memory.h>')
+          edit("nb9_main.c", "extern const syscall_fn_t sys_call_table[];", "static syscall_fn_t *nb9_sct;")
+          edit("nb9_main.c", "sys_call_table", "nb9_sct", 3)
+          p = DST/"nb9_main.c"; t = p.read_text()
+          a = t.index("static int nb9_install_hook(void)"); b = t.index("static long nb9_dispatch(")
+          t = t[:a] + '''static int nb9_write_slot(unsigned long slot, syscall_fn_t val)
+          {
+              struct page *pg = phys_to_page(__pa_symbol(slot));
+              unsigned long off = offset_in_page(slot);
+              void *alias = vmap(&pg, 1, VM_MAP, PAGE_KERNEL);
+              if (!alias)
+                  return -ENOMEM;
+              WRITE_ONCE(*(syscall_fn_t *)((char *)alias + off), val);
+              vunmap(alias);
+              return 0;
+          }
+
+          static int nb9_install_hook(void)
+          {
+              unsigned long slot = (unsigned long)&nb9_sct[__NR_ioctl];
+              int ret;
+              if (nb9_installed)
+                  return 0;
+              nb9_orig_ioctl = READ_ONCE(nb9_sct[__NR_ioctl]);
+              if (!nb9_orig_ioctl)
+                  return -EINVAL;
+              ret = nb9_write_slot(slot, nb9_entry);
+              if (ret)
+                  return ret;
+              nb9_installed = true;
+              return 0;
+          }
+
+          static void nb9_uninstall_hook(void)
+          {
+              unsigned long slot = (unsigned long)&nb9_sct[__NR_ioctl];
+              if (!nb9_installed)
+                  return;
+              nb9_write_slot(slot, nb9_orig_ioctl);
+              nb9_installed = false;
+          }
+
+          ''' + t[b:]
+          p.write_text(t)
+          edit("nb9_main.c", "\tnb9_proc_init();",
+               '\tnb9_sct = (syscall_fn_t *)kallsyms_lookup_name("sys_call_table");\n'
+               '\tif (!nb9_sct) {\n\t\tpr_err("nb9: sys_call_table not found\\n");\n\t\treturn -ENOENT;\n\t}\n'
+               '\tnb9_stealth_resolve();\n\tnb9_proc_resolve();\n\n\tnb9_proc_init();')
+
+          # stealth: resolve unexported/static symbols at runtime, NULL-guarded
+          edit("nb9_stealth.c",
+               "extern struct list_head modules;\nextern struct mutex module_mutex;\nextern unsigned long tainted_mask;\nextern int dmesg_restrict;\nextern int kptr_restrict;\nextern char last_unloaded_module[];",
+               "extern struct mutex module_mutex;\n\n"
+               "static struct list_head *nb9_p_modules;\nstatic unsigned long *nb9_p_tainted;\n"
+               "static int *nb9_p_dmesg;\nstatic int *nb9_p_kptr;\nstatic char *nb9_p_lastmod;\n"
+               "static int (*nb9_p_syslog)(int, char __user *, int, int);\n\n"
+               "void nb9_stealth_resolve(void)\n{\n"
+               "    nb9_p_modules = (struct list_head *)kallsyms_lookup_name(\"modules\");\n"
+               "    nb9_p_tainted = (unsigned long *)kallsyms_lookup_name(\"tainted_mask\");\n"
+               "    nb9_p_dmesg = (int *)kallsyms_lookup_name(\"dmesg_restrict\");\n"
+               "    nb9_p_kptr = (int *)kallsyms_lookup_name(\"kptr_restrict\");\n"
+               "    nb9_p_lastmod = (char *)kallsyms_lookup_name(\"last_unloaded_module\");\n"
+               "    nb9_p_syslog = (void *)kallsyms_lookup_name(\"do_syslog\");\n}")
+          edit("nb9_stealth.c", "nb9_saved_dmesg_restrict = READ_ONCE(dmesg_restrict);",
+               "nb9_saved_dmesg_restrict = nb9_p_dmesg ? READ_ONCE(*nb9_p_dmesg) : 0;")
+          edit("nb9_stealth.c", "nb9_saved_kptr_restrict = READ_ONCE(kptr_restrict);",
+               "nb9_saved_kptr_restrict = nb9_p_kptr ? READ_ONCE(*nb9_p_kptr) : 0;")
+          edit("nb9_stealth.c", "WRITE_ONCE(dmesg_restrict, nb9_saved_dmesg_restrict);",
+               "if (nb9_p_dmesg) WRITE_ONCE(*nb9_p_dmesg, nb9_saved_dmesg_restrict);")
+          edit("nb9_stealth.c", "WRITE_ONCE(kptr_restrict, nb9_saved_kptr_restrict);",
+               "if (nb9_p_kptr) WRITE_ONCE(*nb9_p_kptr, nb9_saved_kptr_restrict);")
+          edit("nb9_stealth.c", "clear_bit(TAINT_OOT_MODULE, &tainted_mask);",
+               "if (nb9_p_tainted) clear_bit(TAINT_OOT_MODULE, nb9_p_tainted);")
+          edit("nb9_stealth.c", "clear_bit(TAINT_UNSIGNED_MODULE, &tainted_mask);",
+               "if (nb9_p_tainted) clear_bit(TAINT_UNSIGNED_MODULE, nb9_p_tainted);")
+          edit("nb9_stealth.c", "last_unloaded_module[0] = '\\0';",
+               "if (nb9_p_lastmod) nb9_p_lastmod[0] = '\\0';")
+          edit("nb9_stealth.c", "WRITE_ONCE(dmesg_restrict, 1);",
+               "if (nb9_p_dmesg) WRITE_ONCE(*nb9_p_dmesg, 1);")
+          edit("nb9_stealth.c", "WRITE_ONCE(kptr_restrict, 2);",
+               "if (nb9_p_kptr) WRITE_ONCE(*nb9_p_kptr, 2);")
+          edit("nb9_stealth.c", "do_syslog(SYSLOG_ACTION_CLEAR, NULL, 0, SYSLOG_FROM_READER);",
+               "if (nb9_p_syslog) nb9_p_syslog(SYSLOG_ACTION_CLEAR, NULL, 0, SYSLOG_FROM_READER);")
+          edit("nb9_stealth.c", "list_add_tail_rcu(&mod->list, &modules);",
+               "if (nb9_p_modules) list_add_tail_rcu(&mod->list, nb9_p_modules);")
+
+          # proc: tasklist_lock + kallsyms_lookup_size_offset are NOT exported
+          edit("nb9_proc.c", '#include "nb9.h"',
+               '#include "nb9.h"\n\nstatic rwlock_t *nb9_p_tasklist;\n'
+               'static int (*nb9_p_sizeoff)(unsigned long, unsigned long *, unsigned long *);\n\n'
+               'void nb9_proc_resolve(void)\n{\n'
+               '    nb9_p_tasklist = (rwlock_t *)kallsyms_lookup_name("tasklist_lock");\n'
+               '    nb9_p_sizeoff = (void *)kallsyms_lookup_name("kallsyms_lookup_size_offset");\n'
+               '    if (!nb9_p_tasklist)\n        pr_err("nb9: tasklist_lock not found\\n");\n}')
+          edit("nb9_proc.c", "&tasklist_lock", "nb9_p_tasklist", 11)
+          edit("nb9_proc.c", "!kallsyms_lookup_size_offset(addr, &size, &offset)",
+               "(!nb9_p_sizeoff || !nb9_p_sizeoff(addr, &size, &offset))", 2)
+          edit("nb9_proc.c", "if (!nb9_exit_kp_ok)", "if (!nb9_exit_kp_ok || !nb9_p_tasklist)")
+          edit("nb9_proc.c", "long nb9_cmd_recover(void)\n{\n",
+               "long nb9_cmd_recover(void)\n{\n\tif (!nb9_p_tasklist)\n\t\treturn -EOPNOTSUPP;\n")
+
+          # breakpoints: stub returns NULL when HW_BREAKPOINT off -> degrade, don't crash
+          edit("nb9_bp.c", "if (IS_ERR(ev))\n\t\treturn PTR_ERR(ev);",
+               "if (IS_ERR(ev))\n\t\treturn PTR_ERR(ev);\n\tif (!ev)\n\t\treturn -EOPNOTSUPP;")
+
+          (DST/"Makefile").write_text(
+              "obj-m += nb9.o\n"
+              "nb9-objs := nb9_main.o nb9_entry.o nb9_bp.o nb9_mem.o nb9_proc.o nb9_hook.o\n"
+              "nb9-objs += nb9_touch.o nb9_gyro.o nb9_tracking.o nb9_stealth.o\n"
+              "ccflags-y += -I$(src)\n")
+          print("NB9 module adapted: self-resolving, safe hook write, QX excluded")
+          PY
+
+      - name: Build nb9.ko against this kernel
+        run: |
+          export PATH="/usr/lib/llvm-14/bin:$PATH"
+          make -C out M="$GITHUB_WORKSPACE/nb9-module" ARCH=arm64 LLVM=1 LLVM_IAS=1 modules
+
+      - name: Verify kernel + module
+        run: |
+          grep -q '^CONFIG_KSU_MANUAL_HOOK=y'    out/.config
+          grep -q '^# CONFIG_KPROBES is not set' out/.config
+          grep -q '^CONFIG_MODULES=y'            out/.config
+          grep -q '^CONFIG_KALLSYMS_ALL=y'       out/.config
+          grep -q '^CONFIG_PERF_EVENTS=y'        out/.config
+          grep -q '^# CONFIG_LTO_CLANG is not set' out/.config
+          grep -q 'ksu_'    out/System.map
+          grep -q 'susfs'   out/System.map
+          REL="$(cat out/include/config/kernel.release)"
+          VM="$(modinfo -F vermagic nb9-module/nb9.ko)"
+          echo "kernel: $REL"; echo "module: $VM"
+          case "$VM" in "$REL"*) echo "vermagic OK";; *) exit 1;; esac
+          ! grep -q 'qx_main' out/System.map
+
+      - name: Package
+        run: |
+          cp nb9-module/nb9.ko dist/nb9.ko
+          modinfo -F vermagic nb9-module/nb9.ko > dist/vermagic.txt
+          cp out/Module.symvers dist/Module.symvers
+          cat > dist/README.txt <<'EOF'
+          1. Flash KSUNext-SUSFS-nashc.zip (your working kernel + NB9 module base).
+          2. Termux:
+             su
+             cp /sdcard/Download/nb9.ko /data/local/tmp/
+             insmod /data/local/tmp/nb9.ko
+             dmesg | tail -40     # expect: nb9: ready (ABI 601..632, sys_ioctl hooked)
+          3. Unload: rmmod nb9
+          Notes:
+           - "kprobe unavailable: -38" warnings are EXPECTED (KPROBES off).
+             gyro(608)/hide(605) return -EOPNOTSUPP; core ABI works.
+           - Do NOT auto-load at boot until proven stable.
+          EOF
+          git init -q ../ak3
+          git -C ../ak3 fetch -q --depth 1 https://github.com/osm0sis/AnyKernel3 HEAD
+          git -C ../ak3 checkout -q FETCH_HEAD
+          cat > ../ak3/anykernel.sh <<'EOF'
+          ### AnyKernel3 Ramdisk Mod Script
+          properties() { '
+          kernel.string=nashc 4.19 KSU Next + SUSFS (NB9 module base) by 124sami
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=nashc
+          device.name2=RMX3085
+          device.name3=RMX3085L1
+          device.name4=ossi
+          device.name5=RE54E4L1
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
+          BLOCK=boot;
+          IS_SLOT_DEVICE=auto;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+          . tools/ak3-core.sh;
+          split_boot;
+          flash_boot;
+          EOF
+          cp dist/Image.gz ../ak3/
+          (cd ../ak3 && zip -qr9 "$GITHUB_WORKSPACE/dist/KSUNext-SUSFS-nashc.zip" . -x '.git/*' '.github/*' README.md)
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nashc-ksu-nb9-module
+          path: |
+            dist/
+            out/.config
+          include-hidden-files: true
+          if-no-files-found: warn
