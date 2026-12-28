@@ -215,6 +215,7 @@ jobs:
           cp nb9-module/nb9.ko dist/nb9.ko
           modinfo -F vermagic nb9-module/nb9.ko > dist/vermagic.txt
           cp out/Module.symvers dist/Module.symvers
+          cp out/System.map dist/System.map
           cat > dist/README.txt <<'EOF'
           1. Flash KSUNext-SUSFS-nashc.zip (your working kernel + NB9 module base).
           2. Termux:
